@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Balanced Papirus steel-blue disc gradient (clearly visible on dark docks, yet soft and refined) -->
+    <linearGradient id="discBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3F6E9C" />
+      <stop offset="100%" stop-color="#2F567E" />
+    </linearGradient>
+
+    <linearGradient id="orangeFlat" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F95700" />
+      <stop offset="100%" stop-color="#FF7A33" />
+    </linearGradient>
+
+    <linearGradient id="lightArrow" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#E2E8F0" />
+      <stop offset="100%" stop-color="#FFFFFF" />
+    </linearGradient>
+
+    <!-- Clean knockout mask around the pulse line on the bars -->
+    <mask id="pulseCutout">
+      <rect width="1024" height="1024" fill="white" />
+      <path
+        d="M 232 536 L 404 536 L 434 490 L 468 592 L 512 396 L 556 632 L 590 506 L 620 536 L 792 536"
+        fill="none"
+        stroke="black"
+        stroke-width="68"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      />
+    </mask>
+
+    <!-- Circular clip for the bottom of the 3 bars -->
+    <clipPath id="innerCircle">
+      <circle cx="512" cy="512" r="274" />
+    </clipPath>
+  </defs>
+
+  <!-- Full-size Papirus circular disc matching Chrome/Spotify/Telegram dock proportion (transparent outside) -->
+  <circle cx="512" cy="512" r="478" fill="url(#discBg)" />
+
+  <!-- Emblem scaled up proportionally to fill the larger disc -->
+  <g transform="translate(512 512) scale(0.95) translate(-512 -512)">
+    <!-- 3 ascending dashboard bars -->
+    <g clip-path="url(#innerCircle)" mask="url(#pulseCutout)">
+      <path d="M 326 462 L 428 424 L 428 790 L 326 790 Z" fill="url(#orangeFlat)" />
+      <path d="M 461 412 L 563 374 L 563 790 L 461 790 Z" fill="url(#orangeFlat)" />
+      <path d="M 596 362 L 698 324 L 698 790 L 596 790 Z" fill="url(#orangeFlat)" />
+    </g>
+
+    <!-- Centered telemetry pulse line (bright ice-cyan for strong contrast on royal blue & orange) -->
+    <path
+      d="M 248 536 L 404 536 L 434 490 L 468 592 L 512 396 L 556 632 L 590 506 L 620 536 L 776 536"
+      fill="none"
+      stroke="#67E8F9"
+      stroke-width="36"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+
+    <!-- Left/Top Sync Arrow (crisp soft white) -->
+    <path
+      d="M 358 836 A 358 358 0 0 1 488 155"
+      fill="none"
+      stroke="url(#lightArrow)"
+      stroke-width="52"
+      stroke-linecap="round"
+    />
+    <polygon points="476,80 588,156 476,232" fill="#F8FAFC" />
+
+    <!-- Right/Bottom Sync Arrow (Strava orange) -->
+    <path
+      d="M 666 188 A 358 358 0 0 1 536 869"
+      fill="none"
+      stroke="url(#orangeFlat)"
+      stroke-width="52"
+      stroke-linecap="round"
+    />
+    <polygon points="548,944 436,868 548,792" fill="#FC520A" />
+  </g>
+</svg>

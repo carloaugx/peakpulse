@@ -1,0 +1,2114 @@
+/* PeakPulse Desktop Dashboard Frontend */
+
+const state = {
+  view: "monthly",
+  sport: "All",
+  allSports: [],
+  year: "",
+  month: "",
+  monthlySport: "All",
+  monthlyCompare: "none",
+  availableMonths: [],
+  search: "",
+  racesOnly: false,
+  distMinKm: null,
+  distMaxKm: null,
+  distAvailableMaxKm: 100,
+  sortBy: "date",
+  sortDir: "desc",
+  page: 0,
+  pageSize: 50,
+  overviewData: null,
+  monthlyData: null,
+  mapData: null,
+  loadedMapFilterKey: null,
+  placesMap: null,
+  placesCanvasRenderer: null,
+  placesTileLayer: null,
+  placesHeatLayer: null,
+  placesRoutesLayer: null,
+  placesMarkersLayer: null,
+  mapMode: "both",
+  mapBasemap: "light",
+  mapColorBy: "glow",
+  placeResolveRunId: 0,
+  tableCityResolveRunId: 0,
+  reqSeq: { overview: 0, monthly: 0, places: 0, activities: 0 },
+  placeMarkersByRank: {},
+  detailRecord: null,
+  detailStreams: null,
+  detailTab: "laps",
+  syncEventSource: null,
+  wasSyncRunning: false,
+  charts: {},
+  map: null,
+  mapLayer: null,
+};
+
+// ---------- Formatting Helpers ----------
+
+function fmtNumber(n, decimals = 0) {
+  if (n === null || n === undefined || Number.isNaN(n)) return "—";
+  return Number(n).toLocaleString("en-US", {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  });
+}
+
+function fmtDuration(seconds) {
+  if (!seconds) return "0:00";
+  const s = Math.round(seconds);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+  return `${m}:${String(rem).padStart(2, "0")}`;
+}
+
+function fmtPaceOrSpeed(speedMps, sport) {
+  if (!speedMps || speedMps <= 0.1) return "—";
+  const isRunLike = ["Run", "TrailRun", "Walk", "Hike"].includes(sport);
+  if (isRunLike) {
+    const totalSec = Math.round(1000 / speedMps);
+    const min = Math.floor(totalSec / 60);
+    const sec = totalSec % 60;
+    return `${min}:${String(sec).padStart(2, "0")} /km`;
+  }
+  return `${(speedMps * 3.6).toFixed(1)} km/h`;
+}
+
+function fmtBytes(bytes) {
+  if (!bytes) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let val = bytes;
+  let i = 0;
+  while (val >= 1024 && i < units.length - 1) {
+    val /= 1024;
+    i++;
+  }
+  return `${val.toFixed(2)} ${units[i]}`;
+}
+
+function fmtDateShort(iso) {
+  if (!iso) return "—";
+  return iso.slice(0, 10);
+}
+
+function fmtMonthLabel(ym, short = false) {
+  if (!ym || ym.length < 7) return ym || "—";
+  const [y, m] = ym.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, 1));
+  return dt.toLocaleDateString("en-US", {
+    month: short ? "short" : "long",
+    year: "numeric",
+    timeZone: "UTC",
+  });
+}
+
+function decodePolyline(str) {
+  if (!str) return [];
+  let index = 0;
+  let lat = 0;
+  let lng = 0;
+  const coords = [];
+  while (index < str.length) {
+    let shift = 0;
+    let result = 0;
+    let b;
+    do {
+      b = str.charCodeAt(index++) - 63;
+      result |= (b & 0x1f) << shift;
+      shift += 5;
+    } while (b >= 0x20);
+    lat += result & 1 ? ~(result >> 1) : result >> 1;
+
+    shift = 0;
+    result = 0;
+    do {
+      b = str.charCodeAt(index++) - 63;
+      result |= (b & 0x1f) << shift;
+      shift += 5;
+    } while (b >= 0x20);
+    lng += result & 1 ? ~(result >> 1) : result >> 1;
+
+    coords.push([lat / 1e5, lng / 1e5]);
+  }
+  return coords;
+}
+
+// ---------- Theme ----------
+
+function getThemeColors() {
+  const dark = document.documentElement.getAttribute("data-theme") === "dark";
+  return {
+    dark,
+    text: dark ? "#e2e8f0" : "#1e293b",
+    muted: dark ? "#94a3b8" : "#64748b",
+    grid: dark ? "#334155" : "#e2e8f0",
+    surface: dark ? "#1e293b" : "#ffffff",
+    tooltipBg: dark ? "rgba(15, 23, 42, 0.96)" : "rgba(255, 255, 255, 0.97)",
+    orange: dark ? "#ff5e1a" : "#fc4c02",
+    cyan: dark ? "#22d3ee" : "#06a7c7",
+    slate: dark ? "#64748b" : "#334155",
+    green: dark ? "#22c55e" : "#16a34a",
+    heatmapEmpty: dark ? "#162032" : "#eef2f6",
+  };
+}
+
+function axisTooltip(c, extra = {}) {
+  return {
+    trigger: "axis",
+    backgroundColor: c.tooltipBg,
+    borderColor: c.grid,
+    borderWidth: 1,
+    textStyle: { color: c.text, fontSize: 12.5 },
+    ...extra,
+  };
+}
+
+function safeStorageGet(key, fallback = null) {
+  try {
+    return window.localStorage.getItem(key) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function safeStorageSet(key, value) {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Ignore when localStorage is unavailable (e.g. restricted WebKitGTK context)
+  }
+}
+
+function applyTheme(theme) {
+  document.documentElement.setAttribute("data-theme", theme);
+  safeStorageSet("peakpulse-theme", theme);
+  const icon = document.getElementById("theme-icon");
+  const label = document.getElementById("theme-label");
+  if (theme === "dark") {
+    icon.textContent = "☀";
+    label.textContent = "Light Mode";
+  } else {
+    icon.textContent = "☾";
+    label.textContent = "Dark Mode";
+  }
+  // Keep Places basemap in sync with Light/Dark theme unless user chose satellite/topo
+  if (state.mapBasemap === "light" || state.mapBasemap === "dark") {
+    const syncedBasemap = theme === "dark" ? "dark" : "light";
+    const sel = document.getElementById("map-basemap");
+    if (sel) sel.value = syncedBasemap;
+    setPlacesBasemap(syncedBasemap);
+  }
+  if (state.overviewData) renderOverviewCharts(state.overviewData);
+  if (state.monthlyData) renderMonthlyCharts(state.monthlyData);
+  if (state.detailStreams) renderTelemetryChart(state.detailStreams, state.detailRecord);
+}
+
+// ---------- ECharts Helpers ----------
+
+function getChart(id) {
+  const el = document.getElementById(id);
+  if (!el || typeof window.echarts === "undefined") return null;
+  if (!state.charts[id]) {
+    const chart = window.echarts.init(el);
+    state.charts[id] = chart;
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(() => {
+        if (el.clientWidth > 0 && el.clientHeight > 0) {
+          chart.resize();
+        }
+      });
+      ro.observe(el);
+    }
+  }
+  return state.charts[id];
+}
+
+window.addEventListener("resize", () => {
+  Object.values(state.charts).forEach((ch) => ch && ch.resize());
+  if (state.map) state.map.invalidateSize();
+});
+
+// ---------- API Calls ----------
+
+async function apiGet(url) {
+  const res = await fetch(url);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || res.statusText);
+  }
+  return res.json();
+}
+
+async function apiPost(url, body = {}) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || res.statusText);
+  }
+  return res.json();
+}
+
+// ---------- Navigation ----------
+
+const VIEW_META = {
+  overview: ["Overview", "Training volume, consistency, and trends"],
+  monthly: ["Monthly", "Current month progress vs previous month & last year"],
+  places: ["Places & Heatmap", "Explore every route, hotspot, and region you have visited"],
+  activities: ["Activities", "Browse all sessions, GPS routes, and per-second telemetry"],
+  sync: ["Sync & API Control Panel", "Incremental Strava sync, rate limits, and archive health"],
+};
+
+function switchView(viewName) {
+  state.view = viewName;
+  document.querySelectorAll(".nav-item").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.view === viewName);
+  });
+  document.querySelectorAll(".view").forEach((sec) => {
+    sec.classList.toggle("active", sec.id === `view-${viewName}`);
+  });
+  const [title, subtitle] = VIEW_META[viewName] || ["PeakPulse", ""];
+  document.getElementById("page-title").textContent = title;
+  document.getElementById("page-subtitle").textContent = subtitle;
+
+  const filters = document.getElementById("global-filters");
+  filters.style.visibility = viewName === "sync" ? "hidden" : "visible";
+  const isMonthly = viewName === "monthly";
+  const showGlobalSelects = !isMonthly && viewName !== "sync";
+  document.getElementById("monthly-topbar-controls").style.display = isMonthly ? "flex" : "none";
+  document.getElementById("filter-sport").style.display = showGlobalSelects ? "" : "none";
+  document.getElementById("filter-year").style.display = showGlobalSelects ? "" : "none";
+
+  if (viewName === "overview") {
+    loadOverview().catch(console.error);
+  } else if (viewName === "monthly") {
+    loadMonthly().catch(console.error);
+  } else if (viewName === "places") {
+    const currentKey = `${state.sport}|${state.year}`;
+    if (state.mapData && state.loadedMapFilterKey === currentKey && state.placesMap) {
+      requestAnimationFrame(() => {
+        state.placesMap.invalidateSize({ pan: false });
+        renderPlacesLayers(state.mapData, false);
+      });
+    } else {
+      loadPlacesMap().catch(console.error);
+    }
+  } else if (viewName === "activities") {
+    closeActivityDetail();
+    loadActivities().catch(console.error);
+  } else if (viewName === "sync") {
+    loadStatus().catch(console.error);
+  }
+  setTimeout(() => {
+    Object.values(state.charts).forEach((ch) => ch && ch.resize());
+    if (state.placesMap && viewName === "places") state.placesMap.invalidateSize();
+  }, 60);
+}
+
+// ---------- Overview ----------
+
+async function loadOverview() {
+  const seq = ++state.reqSeq.overview;
+  const params = new URLSearchParams();
+  if (state.sport && state.sport !== "All") params.set("sport", state.sport);
+  if (state.year) params.set("year", state.year);
+
+  const data = await apiGet(`/api/overview?${params.toString()}`);
+  if (seq !== state.reqSeq.overview) return;
+  state.overviewData = data;
+  populateFilterDropdowns(data.filters);
+  renderOverviewKpis(data.kpis);
+  renderOverviewCharts(data);
+}
+
+function populateSportDropdown(sports) {
+  const sportSel = document.getElementById("filter-sport");
+  sportSel.innerHTML = `<option value="All">All Sports</option>`;
+  sports.forEach((sp) => {
+    const opt = document.createElement("option");
+    opt.value = sp;
+    opt.textContent = sp;
+    sportSel.appendChild(opt);
+  });
+  if (state.sport !== "All" && !sports.includes(state.sport)) {
+    state.sport = "All";
+  }
+  sportSel.value = state.sport;
+}
+
+function populateFilterDropdowns(filters) {
+  if (filters.available_sports.length > 0) {
+    state.allSports = filters.available_sports;
+    populateSportDropdown(state.allSports);
+  }
+  const yearSel = document.getElementById("filter-year");
+  if (yearSel.options.length <= 1 && filters.available_years.length > 0) {
+    filters.available_years.forEach((yr) => {
+      const opt = document.createElement("option");
+      opt.value = String(yr);
+      opt.textContent = String(yr);
+      yearSel.appendChild(opt);
+    });
+  }
+}
+
+function renderOverviewKpis(kpis) {
+  document.getElementById("kpi-count").textContent = fmtNumber(kpis.total_activities);
+  document.getElementById("kpi-longest").textContent = `Longest: ${fmtNumber(kpis.longest_distance_km, 1)} km`;
+  document.getElementById("kpi-distance").textContent = `${fmtNumber(kpis.total_distance_km, 1)} km`;
+  document.getElementById("kpi-elevation").textContent = `${fmtNumber(kpis.total_elevation_m)} m`;
+  document.getElementById("kpi-time").textContent = `${fmtNumber(kpis.total_moving_hours, 1)} h`;
+  document.getElementById("kpi-hr").textContent = kpis.avg_heartrate ? `${kpis.avg_heartrate} bpm` : "—";
+}
+
+function renderOverviewCharts(data) {
+  if (typeof window.echarts === "undefined") return;
+  const c = getThemeColors();
+
+  // 1. Monthly Volume
+  const monthlyChart = getChart("chart-monthly");
+  monthlyChart.setOption({
+    tooltip: axisTooltip(c),
+    legend: { top: 0, textStyle: { color: c.muted } },
+    grid: { left: 48, right: 50, top: 36, bottom: 28 },
+    xAxis: {
+      type: "category",
+      data: data.monthly.map((m) => m.month),
+      axisLabel: { color: c.muted, fontSize: 11 },
+      axisLine: { lineStyle: { color: c.grid } },
+    },
+    yAxis: [
+      {
+        type: "value",
+        name: "km",
+        nameTextStyle: { color: c.muted },
+        axisLabel: { color: c.muted },
+        splitLine: { lineStyle: { color: c.grid, type: "dashed" } },
+      },
+      {
+        type: "value",
+        name: "elev (m)",
+        nameTextStyle: { color: c.muted },
+        axisLabel: { color: c.muted },
+        splitLine: { show: false },
+      },
+    ],
+    series: [
+      {
+        name: "Distance (km)",
+        type: "bar",
+        data: data.monthly.map((m) => m.distance_km),
+        itemStyle: { color: c.orange, borderRadius: [4, 4, 0, 0] },
+      },
+      {
+        name: "Elevation (m)",
+        type: "line",
+        yAxisIndex: 1,
+        smooth: true,
+        symbol: "circle",
+        symbolSize: 5,
+        data: data.monthly.map((m) => m.elevation_m),
+        itemStyle: { color: c.cyan },
+        lineStyle: { width: 2.2, color: c.cyan },
+      },
+    ],
+  });
+
+  // 2. Yearly Progression
+  const yearlyChart = getChart("chart-yearly");
+  yearlyChart.setOption({
+    tooltip: axisTooltip(c, {
+      formatter: (params) => {
+        const p = params[0];
+        const row = data.yearly[p.dataIndex];
+        return `<strong>${row.year}</strong><br/>Distance: ${fmtNumber(row.distance_km, 1)} km<br/>Activities: ${row.count}<br/>Elevation: ${fmtNumber(row.elevation_m)} m`;
+      },
+    }),
+    grid: { left: 52, right: 20, top: 24, bottom: 28 },
+    xAxis: {
+      type: "category",
+      data: data.yearly.map((y) => y.year),
+      axisLabel: { color: c.muted },
+      axisLine: { lineStyle: { color: c.grid } },
+    },
+    yAxis: {
+      type: "value",
+      name: "km",
+      nameTextStyle: { color: c.muted },
+      axisLabel: { color: c.muted },
+      splitLine: { lineStyle: { color: c.grid, type: "dashed" } },
+    },
+    series: [
+      {
+        name: "Distance (km)",
+        type: "bar",
+        barMaxWidth: 42,
+        data: data.yearly.map((y) => y.distance_km),
+        itemStyle: { color: c.orange, borderRadius: [6, 6, 0, 0] },
+      },
+    ],
+  });
+
+  // 3. Calendar Heatmap
+  const hmYear = data.filters.heatmap_year;
+  document.getElementById("heatmap-year-label").textContent = `Daily distance (${hmYear})`;
+  const hmData = data.heatmap.map((d) => [d.date, d.distance_km]);
+  const maxKm = Math.max(10, ...data.heatmap.map((d) => d.distance_km));
+  const heatmapChart = getChart("chart-heatmap");
+  heatmapChart.setOption({
+    tooltip: {
+      backgroundColor: c.tooltipBg,
+      borderColor: c.grid,
+      borderWidth: 1,
+      textStyle: { color: c.text, fontSize: 12.5 },
+      formatter: (p) => `${p.value[0]}<br/><strong>${p.value[1]} km</strong>`,
+    },
+    visualMap: {
+      min: 0,
+      max: Math.ceil(maxKm),
+      show: false,
+      inRange: {
+        color: [c.heatmapEmpty, "#fed7aa", "#fb923c", "#fc4c02", "#b91c1c"],
+      },
+    },
+    calendar: {
+      top: 28,
+      left: 36,
+      right: 16,
+      bottom: 10,
+      cellSize: ["auto", 16],
+      range: String(hmYear),
+      itemStyle: { borderWidth: 2, borderColor: c.surface, color: c.heatmapEmpty },
+      splitLine: { show: false },
+      yearLabel: { show: false },
+      dayLabel: { color: c.muted, fontSize: 10 },
+      monthLabel: { color: c.muted, fontSize: 11 },
+    },
+    series: [
+      {
+        type: "heatmap",
+        coordinateSystem: "calendar",
+        data: hmData,
+      },
+    ],
+  });
+
+  // 4. Sport Breakdown
+  const sportsChart = getChart("chart-sports");
+  const palette = [c.orange, c.cyan, "#6366f1", "#10b981", "#f59e0b", "#ec4899"];
+  sportsChart.setOption({
+    tooltip: {
+      trigger: "item",
+      backgroundColor: c.tooltipBg,
+      borderColor: c.grid,
+      borderWidth: 1,
+      textStyle: { color: c.text, fontSize: 12.5 },
+      formatter: "{b}: {c} ({d}%)",
+    },
+    legend: { bottom: 0, textStyle: { color: c.muted } },
+    color: palette,
+    series: [
+      {
+        type: "pie",
+        radius: ["48%", "74%"],
+        center: ["50%", "44%"],
+        itemStyle: { borderRadius: 6, borderColor: c.surface, borderWidth: 2 },
+        label: { color: c.text, formatter: "{b}\n{c}" },
+        data: data.sport_breakdown.map((s) => ({ name: s.sport, value: s.count })),
+      },
+    ],
+  });
+
+  // 5. Recent Speed & HR Trend
+  const trendChart = getChart("chart-trend");
+  trendChart.setOption({
+    tooltip: axisTooltip(c),
+    legend: { top: 0, textStyle: { color: c.muted } },
+    grid: { left: 46, right: 48, top: 36, bottom: 28 },
+    xAxis: {
+      type: "category",
+      data: data.trend.map((t) => t.date),
+      axisLabel: { color: c.muted, fontSize: 11 },
+      axisLine: { lineStyle: { color: c.grid } },
+    },
+    yAxis: [
+      {
+        type: "value",
+        name: "km/h",
+        nameTextStyle: { color: c.muted },
+        axisLabel: { color: c.muted },
+        splitLine: { lineStyle: { color: c.grid, type: "dashed" } },
+      },
+      {
+        type: "value",
+        name: "bpm",
+        nameTextStyle: { color: c.muted },
+        axisLabel: { color: c.muted },
+        splitLine: { show: false },
+      },
+    ],
+    series: [
+      {
+        name: "Avg Speed (km/h)",
+        type: "line",
+        smooth: true,
+        symbolSize: 5,
+        data: data.trend.map((t) => t.speed_kmh),
+        itemStyle: { color: c.orange },
+        lineStyle: { width: 2, color: c.orange },
+      },
+      {
+        name: "Avg HR (bpm)",
+        type: "line",
+        yAxisIndex: 1,
+        smooth: true,
+        symbolSize: 5,
+        data: data.trend.map((t) => t.avg_hr),
+        itemStyle: { color: c.cyan },
+        lineStyle: { width: 2, color: c.cyan },
+      },
+    ],
+  });
+}
+
+// ---------- Monthly Dashboard ----------
+
+function fmtDelta(curr, prev, unit = "", decimals = 1, prevLabel = "prev") {
+  if (prev === null || prev === undefined) return "—";
+  const diff = curr - prev;
+  if (prev === 0 && curr === 0) return `0${unit} vs ${prevLabel}`;
+  const sign = diff > 0 ? "+" : "";
+  const cls = diff > 0 ? "delta-pos" : diff < 0 ? "delta-neg" : "";
+  const pct = prev > 0 ? ` (${sign}${((diff / prev) * 100).toFixed(0)}%)` : "";
+  return `<span class="${cls}">${sign}${fmtNumber(diff, decimals)}${unit}${pct}</span> vs ${prevLabel}`;
+}
+
+function populateMonthlySportDropdown(sports) {
+  const sel = document.getElementById("monthly-sport");
+  sel.innerHTML = `<option value="All">All Sports</option>`;
+  sports.forEach((sp) => {
+    const opt = document.createElement("option");
+    opt.value = sp;
+    opt.textContent = sp;
+    sel.appendChild(opt);
+  });
+  if (state.monthlySport !== "All" && !sports.includes(state.monthlySport)) {
+    state.monthlySport = "All";
+  }
+  sel.value = state.monthlySport;
+}
+
+async function loadMonthly() {
+  const seq = ++state.reqSeq.monthly;
+  const params = new URLSearchParams();
+  if (state.month) params.set("month", state.month);
+  if (state.monthlySport && state.monthlySport !== "All") params.set("sport", state.monthlySport);
+
+  const data = await apiGet(`/api/monthly?${params.toString()}`);
+  if (seq !== state.reqSeq.monthly) return;
+
+  // Restrict Monthly's own sport selector to sports actually performed in the selected month
+  const monthSports = (data.sport_breakdown || []).map((s) => s.sport);
+  if (state.monthlySport !== "All" && !monthSports.includes(state.monthlySport)) {
+    state.monthlySport = "All";
+    populateMonthlySportDropdown(monthSports);
+    return loadMonthly();
+  }
+  populateMonthlySportDropdown(monthSports);
+
+  state.monthlyData = data;
+  state.month = data.month;
+  state.availableMonths = data.available_months || [];
+
+  const sel = document.getElementById("filter-month");
+  sel.innerHTML = "";
+  const months = state.availableMonths.includes(data.month)
+    ? state.availableMonths
+    : [data.month, ...state.availableMonths];
+  months.forEach((m) => {
+    const opt = document.createElement("option");
+    opt.value = m;
+    opt.textContent = fmtMonthLabel(m);
+    if (m === data.month) opt.selected = true;
+    sel.appendChild(opt);
+  });
+
+  const idx = months.indexOf(data.month);
+  document.getElementById("month-prev").disabled = idx < 0 || idx >= months.length - 1;
+  document.getElementById("month-next").disabled = idx <= 0;
+
+  renderMonthlyKpis(data);
+  renderMonthlyCharts(data);
+  renderMonthlySessions(data.sessions || []);
+}
+
+function renderMonthlyKpis(data) {
+  const mode = state.monthlyCompare;
+  const useYoy = mode === "yoy";
+  const showCompare = mode !== "none";
+  const refKpis = useYoy ? data.yoy_kpis : data.prev_kpis;
+  const refLabel = fmtMonthLabel(useYoy ? data.yoy_month : data.prev_month, true);
+
+  document.getElementById("m-kpi-count").textContent = fmtNumber(data.kpis.count);
+  document.getElementById("m-kpi-distance").textContent = `${fmtNumber(data.kpis.distance_km, 1)} km`;
+  document.getElementById("m-kpi-elevation").textContent = `${fmtNumber(data.kpis.elevation_m)} m`;
+  document.getElementById("m-kpi-time").textContent = `${fmtNumber(data.kpis.moving_hours, 1)} h`;
+  document.getElementById("m-kpi-hr").textContent = data.kpis.avg_hr ? `${data.kpis.avg_hr} bpm` : "—";
+
+  if (!showCompare) {
+    document.getElementById("m-kpi-count-delta").textContent = "Sessions logged";
+    document.getElementById("m-kpi-distance-delta").textContent = "Kilometers logged";
+    document.getElementById("m-kpi-elevation-delta").textContent = "Vertical meters";
+    document.getElementById("m-kpi-time-delta").textContent = "Active hours";
+    document.getElementById("m-kpi-hr-delta").textContent = "Beats per minute";
+    return;
+  }
+
+  document.getElementById("m-kpi-count-delta").innerHTML = fmtDelta(data.kpis.count, refKpis.count, "", 0, refLabel);
+  document.getElementById("m-kpi-distance-delta").innerHTML = fmtDelta(data.kpis.distance_km, refKpis.distance_km, " km", 1, refLabel);
+  document.getElementById("m-kpi-elevation-delta").innerHTML = fmtDelta(data.kpis.elevation_m, refKpis.elevation_m, " m", 0, refLabel);
+  document.getElementById("m-kpi-time-delta").innerHTML = fmtDelta(data.kpis.moving_hours, refKpis.moving_hours, " h", 1, refLabel);
+  document.getElementById("m-kpi-hr-delta").textContent = refKpis.avg_hr
+    ? `${refLabel}: ${refKpis.avg_hr} bpm`
+    : `No HR data in ${refLabel}`;
+}
+
+function renderMonthlyCharts(data) {
+  if (typeof window.echarts === "undefined") return;
+  const c = getThemeColors();
+
+  // 1. Cumulative Distance Curve (stop current month line at today's day)
+  const currShort = fmtMonthLabel(data.month, true);
+  const prevShort = fmtMonthLabel(data.prev_month, true);
+  const yoyShort = fmtMonthLabel(data.yoy_month, true);
+  const mode = state.monthlyCompare;
+  const now = new Date();
+  const todayYm = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+  const isCurrentMonth = data.month === todayYm;
+  const todayDay = now.getDate();
+
+  const cumHintMap = {
+    none: `Cumulative distance (${currShort})`,
+    prev: `${currShort} vs ${prevShort}`,
+    yoy: `${currShort} vs ${yoyShort}`,
+    both: `${currShort} vs ${prevShort} & ${yoyShort}`,
+  };
+  document.getElementById("m-cum-hint").textContent = cumHintMap[mode] || currShort;
+
+  const cumSeries = [
+    {
+      name: currShort,
+      type: "line",
+      smooth: true,
+      showSymbol: false,
+      data: data.daily.map((d) => (isCurrentMonth && d.day > todayDay ? null : d.cum_distance_km)),
+      lineStyle: { color: c.orange, width: 2.8 },
+      itemStyle: { color: c.orange },
+      areaStyle: { color: "rgba(252, 76, 2, 0.10)" },
+    },
+  ];
+  if (mode === "prev" || mode === "both") {
+    cumSeries.push({
+      name: prevShort,
+      type: "line",
+      smooth: true,
+      showSymbol: false,
+      data: data.daily.map((d) => d.prev_cum_distance_km),
+      lineStyle: { color: c.cyan, width: 2, type: "dashed" },
+      itemStyle: { color: c.cyan },
+    });
+  }
+  if (mode === "yoy" || mode === "both") {
+    cumSeries.push({
+      name: yoyShort,
+      type: "line",
+      smooth: true,
+      showSymbol: false,
+      data: data.daily.map((d) => d.yoy_cum_distance_km),
+      lineStyle: { color: c.slate, width: 1.6, type: "dotted" },
+      itemStyle: { color: c.slate },
+    });
+  }
+
+  const cumChart = getChart("chart-m-cumulative");
+  cumChart.clear();
+  cumChart.setOption({
+    tooltip: axisTooltip(c),
+    legend: { top: 0, textStyle: { color: c.muted } },
+    grid: { left: 48, right: 20, top: 36, bottom: 28 },
+    xAxis: {
+      type: "category",
+      data: data.daily.map((d) => d.label),
+      axisLabel: { color: c.muted, fontSize: 11 },
+      axisLine: { lineStyle: { color: c.grid } },
+    },
+    yAxis: {
+      type: "value",
+      name: "km",
+      nameTextStyle: { color: c.muted },
+      axisLabel: { color: c.muted },
+      splitLine: { lineStyle: { color: c.grid, type: "dashed" } },
+    },
+    series: cumSeries,
+  });
+
+  // 2. Daily Volume
+  const dailyChart = getChart("chart-m-daily");
+  dailyChart.setOption({
+    tooltip: axisTooltip(c),
+    legend: { top: 0, textStyle: { color: c.muted } },
+    grid: { left: 46, right: 48, top: 36, bottom: 28 },
+    xAxis: {
+      type: "category",
+      data: data.daily.map((d) => d.label),
+      axisLabel: { color: c.muted, fontSize: 11 },
+      axisLine: { lineStyle: { color: c.grid } },
+    },
+    yAxis: [
+      {
+        type: "value",
+        name: "km",
+        nameTextStyle: { color: c.muted },
+        axisLabel: { color: c.muted },
+        splitLine: { lineStyle: { color: c.grid, type: "dashed" } },
+      },
+      {
+        type: "value",
+        name: "elev (m)",
+        nameTextStyle: { color: c.muted },
+        axisLabel: { color: c.muted },
+        splitLine: { show: false },
+      },
+    ],
+    series: [
+      {
+        name: "Distance (km)",
+        type: "bar",
+        data: data.daily.map((d) => d.distance_km),
+        itemStyle: { color: c.orange, borderRadius: [3, 3, 0, 0] },
+      },
+      {
+        name: "Elevation (m)",
+        type: "line",
+        yAxisIndex: 1,
+        smooth: true,
+        symbolSize: 4,
+        data: data.daily.map((d) => d.elevation_m),
+        itemStyle: { color: c.cyan },
+        lineStyle: { color: c.cyan, width: 2 },
+      },
+    ],
+  });
+
+  // 3. Weekly Breakdown
+  const weeklyChart = getChart("chart-m-weekly");
+  weeklyChart.setOption({
+    tooltip: axisTooltip(c),
+    legend: { top: 0, textStyle: { color: c.muted } },
+    grid: { left: 48, right: 44, top: 36, bottom: 28 },
+    xAxis: {
+      type: "category",
+      data: data.weekly.map((w) => w.week),
+      axisLabel: { color: c.muted, fontSize: 11 },
+      axisLine: { lineStyle: { color: c.grid } },
+    },
+    yAxis: [
+      {
+        type: "value",
+        name: "km",
+        nameTextStyle: { color: c.muted },
+        axisLabel: { color: c.muted },
+        splitLine: { lineStyle: { color: c.grid, type: "dashed" } },
+      },
+      {
+        type: "value",
+        name: "sessions",
+        minInterval: 1,
+        nameTextStyle: { color: c.muted },
+        axisLabel: { color: c.muted },
+        splitLine: { show: false },
+      },
+    ],
+    series: [
+      {
+        name: "Distance (km)",
+        type: "bar",
+        barMaxWidth: 40,
+        data: data.weekly.map((w) => w.distance_km),
+        itemStyle: { color: c.orange, borderRadius: [5, 5, 0, 0] },
+      },
+      {
+        name: "Sessions",
+        type: "line",
+        yAxisIndex: 1,
+        symbolSize: 7,
+        data: data.weekly.map((w) => w.count),
+        itemStyle: { color: c.cyan },
+        lineStyle: { color: c.cyan, width: 2.2 },
+      },
+    ],
+  });
+
+  // 4. Session Speed & HR
+  const chronological = [...(data.sessions || [])].reverse();
+  const trendChart = getChart("chart-m-trend");
+  trendChart.setOption({
+    tooltip: axisTooltip(c),
+    legend: { top: 0, textStyle: { color: c.muted } },
+    grid: { left: 46, right: 48, top: 36, bottom: 28 },
+    xAxis: {
+      type: "category",
+      data: chronological.map((s) => fmtDateShort(s.start_date_local).slice(5)),
+      axisLabel: { color: c.muted, fontSize: 11 },
+      axisLine: { lineStyle: { color: c.grid } },
+    },
+    yAxis: [
+      {
+        type: "value",
+        name: "km/h",
+        nameTextStyle: { color: c.muted },
+        axisLabel: { color: c.muted },
+        splitLine: { lineStyle: { color: c.grid, type: "dashed" } },
+      },
+      {
+        type: "value",
+        name: "bpm",
+        nameTextStyle: { color: c.muted },
+        axisLabel: { color: c.muted },
+        splitLine: { show: false },
+      },
+    ],
+    series: [
+      {
+        name: "Avg Speed (km/h)",
+        type: "line",
+        smooth: true,
+        symbolSize: 6,
+        data: chronological.map((s) => s.speed_kmh),
+        itemStyle: { color: c.orange },
+        lineStyle: { color: c.orange, width: 2 },
+      },
+      {
+        name: "Avg HR (bpm)",
+        type: "line",
+        yAxisIndex: 1,
+        smooth: true,
+        symbolSize: 6,
+        data: chronological.map((s) => s.average_heartrate),
+        itemStyle: { color: c.cyan },
+        lineStyle: { color: c.cyan, width: 2 },
+      },
+    ],
+  });
+}
+
+function renderMonthlySessions(sessions) {
+  document.getElementById("m-sessions-count").textContent = `${sessions.length} sessions`;
+  const tbody = document.getElementById("m-sessions-tbody");
+  tbody.innerHTML = "";
+  if (!sessions.length) {
+    tbody.innerHTML = `<tr><td colspan="10" class="muted" style="text-align:center;padding:22px;">No activities recorded in this month.</td></tr>`;
+    return;
+  }
+  sessions.forEach((act) => {
+    const tr = document.createElement("tr");
+    tr.className = "clickable";
+    const badges = [];
+    if (act.has_details) badges.push(`<span class="badge badge-ok">Details</span>`);
+    if (act.has_streams) badges.push(`<span class="badge badge-cyan">Telemetry</span>`);
+    if (!badges.length) badges.push(`<span class="badge badge-idle">Summary</span>`);
+    const cityCell = act.start_city
+      ? escapeHtml(act.start_city)
+      : (act.start_lat !== null && act.start_lat !== undefined ? "…" : "—");
+    const cellKey = (act.start_lat !== null && act.start_lat !== undefined)
+      ? `${act.start_lat.toFixed(2)},${act.start_lng.toFixed(2)}`
+      : "";
+
+    tr.innerHTML = `
+      <td>${fmtDateShort(act.start_date_local)}</td>
+      <td><strong>${escapeHtml(act.name || "Untitled")}</strong></td>
+      <td class="muted" data-city-cell="${cellKey}" title="${escapeHtml(act.start_place || "")}">${cityCell}</td>
+      <td><span class="badge badge-sport">${escapeHtml(act.sport)}</span></td>
+      <td class="num">${fmtNumber(act.distance_km, 2)} km</td>
+      <td class="num">${fmtDuration(act.moving_time)}</td>
+      <td class="num">${fmtPaceOrSpeed(act.average_speed, act.sport)}</td>
+      <td class="num">${fmtNumber(act.elevation_m)} m</td>
+      <td class="num">${act.average_heartrate ? `${act.average_heartrate} bpm` : "—"}</td>
+      <td><div class="badge-group">${badges.join("")}</div></td>
+    `;
+    tr.addEventListener("click", () => {
+      switchView("activities");
+      openActivityDetail(act.id);
+    });
+    tbody.appendChild(tr);
+  });
+  resolveMissingActivityCities(sessions);
+}
+
+async function resolveMissingActivityCities(items) {
+  const runId = ++state.tableCityResolveRunId;
+  const seen = new Set();
+  const toResolve = [];
+  for (const act of items) {
+    if (act.start_city || act.start_lat === null || act.start_lat === undefined) continue;
+    const key = `${act.start_lat.toFixed(2)},${act.start_lng.toFixed(2)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    toResolve.push({ key, lat: act.start_lat, lng: act.start_lng });
+  }
+  for (const item of toResolve) {
+    if (runId !== state.tableCityResolveRunId) return;
+    try {
+      const res = await apiPost("/api/map/resolve-place", { lat: item.lat, lng: item.lng });
+      if (runId !== state.tableCityResolveRunId) return;
+      if (res && res.label) {
+        const city = res.label.split(",")[0].trim() || res.label;
+        document.querySelectorAll(`[data-city-cell="${item.key}"]`).forEach((td) => {
+          td.textContent = city;
+          td.title = res.label;
+        });
+      }
+      if (!res.cached) {
+        await new Promise((r) => setTimeout(r, 1100));
+      }
+    } catch {
+      return;
+    }
+  }
+}
+
+// ---------- Places & Heatmap ----------
+
+const BASEMAPS = {
+  dark: {
+    url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    attr: "&copy; OpenStreetMap contributors",
+  },
+  light: {
+    url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    attr: "&copy; OpenStreetMap contributors",
+  },
+  satellite: {
+    url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    attr: "Tiles &copy; Esri",
+  },
+  topo: {
+    url: "https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",
+    attr: "&copy; OpenTopoMap",
+  },
+};
+
+const SPORT_COLORS = {
+  Run: "#fc4c02",
+  TrailRun: "#ea580c",
+  Ride: "#06b6d4",
+  Walk: "#16a34a",
+  Hike: "#10b981",
+  Swim: "#2563eb",
+  Kayaking: "#9333ea",
+};
+
+const YEAR_PALETTE = [
+  "#6366f1",
+  "#2563eb",
+  "#06b6d4",
+  "#10b981",
+  "#84cc16",
+  "#eab308",
+  "#f97316",
+  "#ef4444",
+  "#ec4899",
+];
+
+function getYearColor(yr) {
+  const idx = Math.max(0, (yr || 2018) - 2018) % YEAR_PALETTE.length;
+  return YEAR_PALETTE[idx];
+}
+
+function getRouteColor(route) {
+  if (state.mapColorBy === "sport") {
+    return SPORT_COLORS[route.sport] || "#f59e0b";
+  }
+  if (state.mapColorBy === "year") {
+    return getYearColor(route.year);
+  }
+  return "#ff5e1a";
+}
+
+function getPlaceMarkerColor(place) {
+  if (state.mapColorBy === "sport") {
+    return SPORT_COLORS[place.top_sport] || "#f59e0b";
+  }
+  if (state.mapColorBy === "year") {
+    return getYearColor(place.last_year);
+  }
+  return "#06a7c7";
+}
+
+function updateMapColorLegend(data) {
+  const box = document.getElementById("map-color-legend");
+  if (!box) return;
+  if (!data || state.mapColorBy === "glow") {
+    box.innerHTML = "";
+    return;
+  }
+  if (state.mapColorBy === "sport") {
+    const sports = [...new Set((data.routes || []).map((r) => r.sport))];
+    box.innerHTML = sports
+      .map((sp) => {
+        const col = SPORT_COLORS[sp] || "#f59e0b";
+        return `<span class="map-legend-item"><span class="map-legend-swatch" style="background:${col}"></span>${escapeHtml(sp)}</span>`;
+      })
+      .join("");
+    return;
+  }
+  if (state.mapColorBy === "year") {
+    const years = [...new Set((data.routes || []).map((r) => r.year).filter(Boolean))].sort();
+    box.innerHTML = years
+      .map((yr) => {
+        const col = getYearColor(yr);
+        return `<span class="map-legend-item"><span class="map-legend-swatch" style="background:${col}"></span>${yr}</span>`;
+      })
+      .join("");
+  }
+}
+
+function ensurePlacesMap() {
+  if (typeof window.L === "undefined") return null;
+  if (!state.placesMap) {
+    state.placesCanvasRenderer = L.canvas({ padding: 0.35 });
+    state.placesMap = L.map("places-map", {
+      zoomControl: true,
+      preferCanvas: true,
+      renderer: state.placesCanvasRenderer,
+    }).setView([45.4642, 9.19], 10);
+    setPlacesBasemap(state.mapBasemap);
+  }
+  return state.placesMap;
+}
+
+function setPlacesBasemap(styleKey) {
+  state.mapBasemap = styleKey;
+  const mapEl = document.getElementById("places-map");
+  if (mapEl) {
+    mapEl.classList.remove("basemap-dark", "basemap-light");
+    if (styleKey === "dark") mapEl.classList.add("basemap-dark");
+    if (styleKey === "light") mapEl.classList.add("basemap-light");
+  }
+  if (!state.placesMap) return;
+  if (state.placesTileLayer) {
+    state.placesMap.removeLayer(state.placesTileLayer);
+  }
+  const cfg = BASEMAPS[styleKey] || BASEMAPS.dark;
+  state.placesTileLayer = L.tileLayer(cfg.url, {
+    attribution: cfg.attr,
+    maxZoom: 18,
+  }).addTo(state.placesMap);
+}
+
+async function loadPlacesMap() {
+  const seq = ++state.reqSeq.places;
+  const params = new URLSearchParams();
+  if (state.sport && state.sport !== "All") params.set("sport", state.sport);
+  if (state.year) params.set("year", state.year);
+
+  const data = await apiGet(`/api/map?${params.toString()}`);
+  if (seq !== state.reqSeq.places) return;
+  state.mapData = data;
+  state.loadedMapFilterKey = `${state.sport}|${state.year}`;
+
+  document.getElementById("p-kpi-tracks").textContent = fmtNumber(data.stats.gps_activities);
+  document.getElementById("p-kpi-places").textContent = fmtNumber(data.stats.places_count);
+  document.getElementById("p-kpi-furthest").textContent = `${fmtNumber(data.stats.furthest_from_home_km, 0)} km`;
+  document.getElementById("p-kpi-cells").textContent = fmtNumber(data.stats.heat_cells);
+
+  renderPlacesList(data.places || []);
+  renderPlacesLayers(data, true);
+  resolveMissingPlaceNames(data.places || []);
+}
+
+function clearPlacesLayers() {
+  if (!state.placesMap) return;
+  if (state.placesHeatLayer) {
+    state.placesMap.removeLayer(state.placesHeatLayer);
+    state.placesHeatLayer = null;
+  }
+  if (state.placesRoutesLayer) {
+    state.placesMap.removeLayer(state.placesRoutesLayer);
+    state.placesRoutesLayer = null;
+  }
+  if (state.placesMarkersLayer) {
+    state.placesMap.removeLayer(state.placesMarkersLayer);
+    state.placesMarkersLayer = null;
+  }
+}
+
+function renderPlacesLayers(data, autoFocus = false) {
+  const map = ensurePlacesMap();
+  if (!map || !data) return;
+  clearPlacesLayers();
+  updateMapColorLegend(data);
+
+  const showHeat = state.mapMode === "heat" || state.mapMode === "both";
+  const showRoutes = state.mapMode === "routes" || state.mapMode === "both";
+
+  if (showHeat && typeof L.heatLayer === "function") {
+    if (state.mapColorBy === "glow" && data.heat_points.length) {
+      state.placesHeatLayer = L.heatLayer(data.heat_points, {
+        radius: 14,
+        blur: 18,
+        maxZoom: 15,
+        minOpacity: 0.32,
+        gradient: {
+          0.15: "#06b6d4",
+          0.45: "#f59e0b",
+          0.72: "#fc4c02",
+          1.0: "#fff176",
+        },
+      }).addTo(map);
+    } else if (data.routes && data.routes.length) {
+      // Group heat layers by sport or year so each group glows in its own color
+      const bucketsByColor = new Map();
+      data.routes.forEach((rt) => {
+        const col = getRouteColor(rt);
+        let b = bucketsByColor.get(col);
+        if (!b) {
+          b = new Map();
+          bucketsByColor.set(col, b);
+        }
+        for (const [ptLat, ptLng] of rt.coords) {
+          const key = `${Math.round(ptLat * 1500)},${Math.round(ptLng * 1500)}`;
+          b.set(key, (b.get(key) || 0) + 1);
+        }
+      });
+      const heatGroup = L.layerGroup();
+      bucketsByColor.forEach((cellMap, col) => {
+        let maxV = 1;
+        cellMap.forEach((v) => { if (v > maxV) maxV = v; });
+        const logMax = Math.log1p(maxV) || 1;
+        const pts = [];
+        cellMap.forEach((v, k) => {
+          const [la, ln] = k.split(",").map(Number);
+          pts.push([la / 1500, ln / 1500, Math.log1p(v) / logMax]);
+        });
+        L.heatLayer(pts, {
+          radius: 13,
+          blur: 16,
+          maxZoom: 15,
+          minOpacity: 0.38,
+          gradient: { 0.2: col, 0.7: col, 1.0: "#ffffff" },
+        }).addTo(heatGroup);
+      });
+      heatGroup.addTo(map);
+      state.placesHeatLayer = heatGroup;
+    }
+  }
+
+  if (showRoutes && data.routes.length) {
+    const group = L.layerGroup();
+    const isCategorized = state.mapColorBy !== "glow";
+    const opacity = state.mapMode === "both" ? (isCategorized ? 0.65 : 0.35) : 0.75;
+    const weight = isCategorized ? 2.6 : 2.2;
+    data.routes.forEach((rt) => {
+      const poly = L.polyline(rt.coords, {
+        renderer: state.placesCanvasRenderer,
+        color: getRouteColor(rt),
+        weight,
+        opacity,
+      });
+      poly.on("click", (ev) => {
+        const cityPart = rt.start_city ? ` • ${escapeHtml(rt.start_city)}` : "";
+        L.popup()
+          .setLatLng(ev.latlng)
+          .setContent(
+            `<strong>${escapeHtml(rt.name)}</strong><br/>` +
+            `${escapeHtml(rt.sport)}${cityPart} • ${rt.date} • ${fmtNumber(rt.distance_km, 1)} km<br/>` +
+            `<a href="#" data-open-activity="${rt.id}" style="color:#fc4c02;font-weight:600;">Open Telemetry &rarr;</a>`
+          )
+          .openOn(map);
+      });
+      poly.addTo(group);
+    });
+    group.addTo(map);
+    state.placesRoutesLayer = group;
+  }
+
+  // Place cluster markers (colored consistently with selected Color mode)
+  state.placeMarkersByRank = {};
+  if (data.places && data.places.length) {
+    const mGroup = L.layerGroup();
+    data.places.forEach((pl) => {
+      const label = pl.place_name || `${pl.lat.toFixed(2)}, ${pl.lng.toFixed(2)}`;
+      const marker = L.circleMarker([pl.lat, pl.lng], {
+        renderer: state.placesCanvasRenderer,
+        radius: Math.min(13, 5 + Math.log1p(pl.count) * 1.4),
+        color: "#ffffff",
+        weight: 1.5,
+        fillColor: getPlaceMarkerColor(pl),
+        fillOpacity: 0.88,
+      });
+      marker.bindTooltip(
+        `<strong>#${pl.rank} ${escapeHtml(label)}</strong><br/>${pl.count} activities • ${fmtNumber(pl.distance_km, 0)} km`,
+        { direction: "top" }
+      );
+      marker.on("click", () => map.flyTo([pl.lat, pl.lng], 13, { duration: 0.8 }));
+      marker.addTo(mGroup);
+      state.placeMarkersByRank[pl.rank] = marker;
+    });
+    mGroup.addTo(map);
+    state.placesMarkersLayer = mGroup;
+  }
+
+  if (autoFocus) {
+    fitAllPlaces(false);
+  }
+  setTimeout(() => {
+    map.invalidateSize();
+    if (autoFocus) fitAllPlaces(false);
+  }, 90);
+}
+
+function fitAllPlaces(animate = true) {
+  if (!state.placesMap || !state.mapData) return;
+  const pts = [];
+  if (state.mapData.routes && state.mapData.routes.length) {
+    state.mapData.routes.forEach((rt) => {
+      if (rt.coords && rt.coords.length) {
+        pts.push(rt.coords[0]);
+        pts.push(rt.coords[rt.coords.length - 1]);
+        if (rt.coords.length > 2) pts.push(rt.coords[Math.floor(rt.coords.length / 2)]);
+      }
+    });
+  } else if (state.mapData.places && state.mapData.places.length) {
+    state.mapData.places.forEach((p) => pts.push([p.lat, p.lng]));
+  }
+  if (!pts.length) return;
+  if (pts.length === 1) {
+    if (animate) state.placesMap.flyTo(pts[0], 13, { duration: 0.7 });
+    else state.placesMap.setView(pts[0], 13);
+  } else {
+    const bounds = L.latLngBounds(pts);
+    if (animate) state.placesMap.flyToBounds(bounds, { padding: [36, 36], duration: 0.8 });
+    else state.placesMap.fitBounds(bounds, { padding: [36, 36] });
+  }
+}
+
+function flyToHomeBase() {
+  if (!state.placesMap || !state.mapData || !state.mapData.stats.home_lat) return;
+  state.placesMap.flyTo(
+    [state.mapData.stats.home_lat, state.mapData.stats.home_lng],
+    12,
+    { duration: 0.8 }
+  );
+}
+
+function renderPlacesList(places) {
+  document.getElementById("places-list-count").textContent = `${places.length} areas`;
+  const box = document.getElementById("places-list");
+  box.innerHTML = "";
+  if (!places.length) {
+    box.innerHTML = `<div class="muted" style="padding:12px;">No GPS activities found for these filters.</div>`;
+    return;
+  }
+  places.forEach((pl) => {
+    const el = document.createElement("div");
+    el.className = "place-item";
+    el.dataset.placeRank = String(pl.rank);
+    const distTag = pl.rank === 1 ? "Home base" : `${fmtNumber(pl.distance_from_home_km, 0)} km away`;
+    const displayLabel = pl.place_name || `${pl.lat.toFixed(2)}°N, ${pl.lng.toFixed(2)}°E`;
+    el.innerHTML = `
+      <div class="place-item-top">
+        <span class="place-item-title" data-place-title="${pl.rank}">#${pl.rank} ${escapeHtml(displayLabel)}</span>
+        <span class="badge badge-sport">${pl.count}</span>
+      </div>
+      <div class="place-item-meta">
+        <span>${fmtNumber(pl.distance_km, 0)} km • ${escapeHtml(pl.top_sport)}</span>
+        <span>${distTag}</span>
+      </div>
+      <div class="place-item-meta" style="margin-top:2px;">
+        <span>${pl.lat.toFixed(3)}, ${pl.lng.toFixed(3)}</span>
+        <span>${pl.first_date.slice(0, 7)} → ${pl.last_date.slice(0, 7)}</span>
+      </div>
+    `;
+    el.addEventListener("click", () => {
+      document.querySelectorAll(".place-item").forEach((n) => n.classList.remove("active"));
+      el.classList.add("active");
+      if (state.placesMap) {
+        state.placesMap.flyTo([pl.lat, pl.lng], 13, { duration: 0.85 });
+      }
+    });
+    box.appendChild(el);
+  });
+}
+
+async function resolveMissingPlaceNames(places) {
+  const runId = ++state.placeResolveRunId;
+  const missing = places.filter((p) => !p.place_name);
+  if (!missing.length) return;
+
+  for (const pl of missing) {
+    if (runId !== state.placeResolveRunId) return;
+    try {
+      const res = await apiPost("/api/map/resolve-place", { lat: pl.lat, lng: pl.lng });
+      if (runId !== state.placeResolveRunId) return;
+      if (res && res.label) {
+        pl.place_name = res.label;
+        const titleEl = document.querySelector(`[data-place-title="${pl.rank}"]`);
+        if (titleEl) titleEl.textContent = `#${pl.rank} ${res.label}`;
+        const marker = state.placeMarkersByRank[pl.rank];
+        if (marker) {
+          marker.setTooltipContent(
+            `<strong>#${pl.rank} ${escapeHtml(res.label)}</strong><br/>${pl.count} activities • ${fmtNumber(pl.distance_km, 0)} km`
+          );
+        }
+      }
+      if (!res.cached) {
+        await new Promise((r) => setTimeout(r, 1100));
+      }
+    } catch {
+      // Skip if offline or rate-limited
+      return;
+    }
+  }
+}
+
+// ---------- Activities List & Detail ----------
+
+function syncDistanceSliderUI() {
+  const minEl = document.getElementById("dist-min");
+  const maxEl = document.getElementById("dist-max");
+  const fillEl = document.getElementById("dist-range-fill");
+  const minLbl = document.getElementById("dist-min-label");
+  const maxLbl = document.getElementById("dist-max-label");
+  const resetBtn = document.getElementById("dist-reset-btn");
+  if (!minEl || !maxEl) return;
+
+  const upper = Math.max(10, state.distAvailableMaxKm || 100);
+  minEl.max = String(upper);
+  maxEl.max = String(upper);
+
+  const curMin = state.distMinKm !== null ? Math.min(state.distMinKm, upper) : 0;
+  const curMax = state.distMaxKm !== null ? Math.min(state.distMaxKm, upper) : upper;
+  minEl.value = String(curMin);
+  maxEl.value = String(curMax);
+  // Keep min handle accessible when both thumbs sit near the right end
+  minEl.style.zIndex = curMin > upper * 0.85 ? "4" : "2";
+  maxEl.style.zIndex = "3";
+
+  const leftPct = (curMin / upper) * 100;
+  const rightPct = (curMax / upper) * 100;
+  fillEl.style.left = `${leftPct}%`;
+  fillEl.style.width = `${Math.max(0, rightPct - leftPct)}%`;
+
+  minLbl.textContent = `${curMin} km`;
+  maxLbl.textContent = `${curMax} km`;
+  const isFiltered = curMin > 0 || curMax < upper;
+  resetBtn.classList.toggle("hidden", !isFiltered);
+}
+
+async function loadActivities() {
+  const seq = ++state.reqSeq.activities;
+  const params = new URLSearchParams({
+    limit: String(state.pageSize),
+    offset: String(state.page * state.pageSize),
+    sort_by: state.sortBy,
+    sort_dir: state.sortDir,
+  });
+  if (state.sport && state.sport !== "All") params.set("sport", state.sport);
+  if (state.year) params.set("year", state.year);
+  if (state.search.trim()) params.set("search", state.search.trim());
+  if (state.racesOnly) params.set("races_only", "true");
+  if (state.distMinKm !== null && state.distMinKm > 0) params.set("min_km", String(state.distMinKm));
+  if (state.distMaxKm !== null && state.distMaxKm < state.distAvailableMaxKm) {
+    params.set("max_km", String(state.distMaxKm));
+  }
+
+  updateActivitiesSortHeaders();
+  const data = await apiGet(`/api/activities?${params.toString()}`);
+  if (seq !== state.reqSeq.activities) return;
+  if (data.max_available_km && data.max_available_km !== state.distAvailableMaxKm) {
+    const wasAtMax = state.distMaxKm === null || state.distMaxKm >= state.distAvailableMaxKm;
+    state.distAvailableMaxKm = data.max_available_km;
+    if (wasAtMax) state.distMaxKm = null;
+    if (state.distMinKm !== null && state.distMinKm > state.distAvailableMaxKm) {
+      state.distMinKm = 0;
+    }
+  }
+  syncDistanceSliderUI();
+  document.getElementById("activities-total-label").textContent = `${fmtNumber(data.total)} activities`;
+
+  const tbody = document.getElementById("activities-tbody");
+  tbody.innerHTML = "";
+  if (!data.items.length) {
+    tbody.innerHTML = `<tr><td colspan="10" class="muted" style="text-align:center;padding:24px;">No activities match your filters.</td></tr>`;
+  } else {
+    data.items.forEach((act) => {
+      const tr = document.createElement("tr");
+      tr.className = "clickable";
+      const badges = [];
+      if (act.has_details) badges.push(`<span class="badge badge-ok">Details</span>`);
+      if (act.has_streams) badges.push(`<span class="badge badge-cyan">Telemetry</span>`);
+      if (!badges.length) badges.push(`<span class="badge badge-idle">Summary</span>`);
+      const cityCell = act.start_city
+        ? escapeHtml(act.start_city)
+        : (act.start_lat !== null && act.start_lat !== undefined ? "…" : "—");
+      const cellKey = (act.start_lat !== null && act.start_lat !== undefined)
+        ? `${act.start_lat.toFixed(2)},${act.start_lng.toFixed(2)}`
+        : "";
+
+      const raceTag = act.is_race ? `<span class="badge badge-race">Race</span>` : "";
+
+      tr.innerHTML = `
+        <td>${fmtDateShort(act.start_date_local)}</td>
+        <td><strong>${escapeHtml(act.name || "Untitled")}</strong>${raceTag}</td>
+        <td class="muted" data-city-cell="${cellKey}" title="${escapeHtml(act.start_place || "")}">${cityCell}</td>
+        <td><span class="badge badge-sport">${escapeHtml(act.sport)}</span></td>
+        <td class="num">${fmtNumber(act.distance_km, 2)} km</td>
+        <td class="num">${fmtDuration(act.moving_time)}</td>
+        <td class="num">${fmtPaceOrSpeed(act.average_speed, act.sport)}</td>
+        <td class="num">${fmtNumber(act.elevation_m)} m</td>
+        <td class="num">${act.average_heartrate ? `${act.average_heartrate} bpm` : "—"}</td>
+        <td><div class="badge-group">${badges.join("")}</div></td>
+      `;
+      tr.addEventListener("click", () => openActivityDetail(act.id));
+      tbody.appendChild(tr);
+    });
+    resolveMissingActivityCities(data.items);
+  }
+
+  const totalPages = Math.max(1, Math.ceil(data.total / state.pageSize));
+  document.getElementById("page-info").textContent = `Page ${state.page + 1} of ${totalPages}`;
+  document.getElementById("page-prev").disabled = state.page === 0;
+  document.getElementById("page-next").disabled = state.page + 1 >= totalPages;
+}
+
+function updateActivitiesSortHeaders() {
+  document.querySelectorAll("#activities-thead-row th.sortable").forEach((th) => {
+    th.classList.remove("sort-asc", "sort-desc");
+    if (th.dataset.sort === state.sortBy) {
+      th.classList.add(state.sortDir === "asc" ? "sort-asc" : "sort-desc");
+    }
+  });
+}
+
+function escapeHtml(text) {
+  const div = document.createElement("div");
+  div.textContent = text;
+  return div.innerHTML;
+}
+
+async function openActivityDetail(activityId) {
+  document.getElementById("activities-list-panel").classList.add("hidden");
+  document.getElementById("activity-detail-panel").classList.remove("hidden");
+
+  const record = await apiGet(`/api/activities/${activityId}`);
+  state.detailRecord = record;
+  state.detailStreams = null;
+
+  document.getElementById("detail-name").textContent = record.name || "Untitled Activity";
+  const detailParts = [record.sport];
+  if (record.start_place) detailParts.push(record.start_place);
+  if (record.start_date_local) detailParts.push(record.start_date_local);
+  if (record.device_name) detailParts.push(record.device_name);
+  document.getElementById("detail-meta").textContent = detailParts.join(" • ");
+  if (!record.start_place && record.start_lat !== null && record.start_lat !== undefined) {
+    apiPost("/api/map/resolve-place", { lat: record.start_lat, lng: record.start_lng })
+      .then((res) => {
+        if (res && res.label && state.detailRecord && state.detailRecord.id === record.id) {
+          detailParts.splice(1, 0, res.label);
+          document.getElementById("detail-meta").textContent = detailParts.join(" • ");
+        }
+      })
+      .catch(() => {});
+  }
+
+  const kpis = [
+    ["Distance", `${fmtNumber((record.distance || 0) / 1000, 2)} km`],
+    ["Moving Time", fmtDuration(record.moving_time)],
+    ["Pace / Speed", fmtPaceOrSpeed(record.average_speed, record.sport)],
+    ["Elevation", `${fmtNumber(record.total_elevation_gain || 0)} m`],
+    ["Avg / Max HR", record.average_heartrate ? `${Math.round(record.average_heartrate)} / ${Math.round(record.max_heartrate || 0)} bpm` : "—"],
+    ["Calories / Gear", record.calories ? `${Math.round(record.calories)} kcal` : (record.gear_name || "—")],
+  ];
+  document.getElementById("detail-kpis").innerHTML = kpis
+    .map(([label, value]) => `<div class="card kpi-card"><span class="kpi-label">${label}</span><strong class="kpi-value" style="font-size:18px;">${escapeHtml(value)}</strong></div>`)
+    .join("");
+
+  document.getElementById("detail-extra-info").textContent = record.gear_name ? `Gear: ${record.gear_name}` : "";
+  renderDetailTable();
+
+  let streams = null;
+  try {
+    streams = await apiGet(`/api/activities/${activityId}/streams`);
+    state.detailStreams = streams;
+  } catch {
+    state.detailStreams = null;
+  }
+
+  renderDetailMap(record, streams);
+  renderTelemetryChart(streams, record);
+}
+
+function closeActivityDetail() {
+  document.getElementById("activity-detail-panel").classList.add("hidden");
+  document.getElementById("activities-list-panel").classList.remove("hidden");
+}
+
+function renderDetailMap(record, streams) {
+  if (typeof window.L === "undefined") {
+    document.getElementById("detail-map-hint").textContent = "Map library unavailable offline";
+    return;
+  }
+  const mapEl = document.getElementById("detail-map");
+  let coords = streams && streams.coords && streams.coords.length ? streams.coords : [];
+  let sourceLabel = "Per-second GPS";
+  if (!coords.length) {
+    coords = decodePolyline(record.map_polyline || record.map_summary_polyline);
+    sourceLabel = coords.length ? "Summary polyline" : "No GPS track available";
+  }
+  document.getElementById("detail-map-hint").textContent = sourceLabel;
+
+  if (!state.map) {
+    state.map = L.map(mapEl, { zoomControl: true });
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      attribution: "&copy; OpenStreetMap",
+      maxZoom: 18,
+    }).addTo(state.map);
+  }
+  if (state.mapLayer) {
+    state.map.removeLayer(state.mapLayer);
+    state.mapLayer = null;
+  }
+
+  if (coords.length) {
+    state.mapLayer = L.polyline(coords, { color: "#fc4c02", weight: 3.5, opacity: 0.9 }).addTo(state.map);
+    state.map.fitBounds(state.mapLayer.getBounds(), { padding: [20, 20] });
+  } else {
+    state.map.setView([45.4642, 9.19], 5);
+  }
+  setTimeout(() => state.map.invalidateSize(), 80);
+}
+
+function renderTelemetryChart(streams, record) {
+  const chart = getChart("detail-telemetry-chart");
+  if (!chart) return;
+  const c = getThemeColors();
+  const hint = document.getElementById("detail-stream-hint");
+
+  if (!streams || !streams.time || !streams.time.length) {
+    hint.textContent = "Not yet synced — run Sync to fetch telemetry streams";
+    chart.clear();
+    chart.setOption({
+      title: {
+        text: "No per-second telemetry synced for this activity yet",
+        left: "center",
+        top: "middle",
+        textStyle: { color: c.muted, fontSize: 13, fontWeight: 500 },
+      },
+    });
+    return;
+  }
+
+  hint.textContent = `${fmtNumber(streams.total_points)} per-second points (${fmtNumber(streams.sampled_points)} plotted)`;
+  const xLabels = streams.distance.some((v) => v !== null)
+    ? streams.distance.map((d) => (d !== null ? `${d.toFixed(2)} km` : ""))
+    : streams.time.map((t) => fmtDuration(t));
+
+  const series = [];
+  if (streams.heartrate.some((v) => v !== null)) {
+    series.push({
+      name: "Heart Rate (bpm)",
+      type: "line",
+      showSymbol: false,
+      smooth: true,
+      data: streams.heartrate,
+      lineStyle: { color: c.cyan, width: 2 },
+      itemStyle: { color: c.cyan },
+    });
+  }
+  if (streams.velocity_smooth.some((v) => v !== null)) {
+    series.push({
+      name: "Speed (km/h)",
+      type: "line",
+      yAxisIndex: 1,
+      showSymbol: false,
+      smooth: true,
+      data: streams.velocity_smooth.map((v) => (v !== null ? Number((v * 3.6).toFixed(2)) : null)),
+      lineStyle: { color: c.orange, width: 2 },
+      itemStyle: { color: c.orange },
+    });
+  }
+  if (streams.altitude.some((v) => v !== null)) {
+    series.push({
+      name: "Altitude (m)",
+      type: "line",
+      yAxisIndex: 1,
+      showSymbol: false,
+      data: streams.altitude,
+      lineStyle: { color: c.slate, width: 1.4, type: "dashed" },
+      areaStyle: { color: "rgba(100,116,139,0.08)" },
+      itemStyle: { color: c.slate },
+    });
+  }
+
+  chart.clear();
+  chart.setOption({
+    tooltip: axisTooltip(c),
+    legend: { top: 0, type: "scroll", textStyle: { color: c.muted } },
+    grid: { left: 50, right: 54, top: 42, bottom: 32 },
+    dataZoom: [{ type: "inside", xAxisIndex: 0 }],
+    xAxis: {
+      type: "category",
+      data: xLabels,
+      axisLabel: { color: c.muted, fontSize: 10 },
+      axisLine: { lineStyle: { color: c.grid } },
+    },
+    yAxis: [
+      {
+        type: "value",
+        name: "bpm",
+        nameTextStyle: { color: c.muted },
+        axisLabel: { color: c.muted },
+        splitLine: { lineStyle: { color: c.grid, type: "dashed" } },
+      },
+      {
+        type: "value",
+        name: "km/h / m",
+        nameTextStyle: { color: c.muted },
+        axisLabel: { color: c.muted },
+        splitLine: { show: false },
+      },
+    ],
+    series,
+  });
+  requestAnimationFrame(() => chart.resize());
+  setTimeout(() => chart.resize(), 120);
+}
+
+function renderDetailTable() {
+  const rec = state.detailRecord;
+  if (!rec) return;
+  const thead = document.getElementById("detail-table-head");
+  const tbody = document.getElementById("detail-table-body");
+
+  if (state.detailTab === "laps") {
+    thead.innerHTML = `<tr><th>#</th><th>Lap</th><th class="num">Distance</th><th class="num">Moving Time</th><th class="num">Pace / Speed</th><th class="num">Avg HR</th><th class="num">Elev.</th></tr>`;
+    if (!rec.laps || !rec.laps.length) {
+      tbody.innerHTML = `<tr><td colspan="7" class="muted" style="text-align:center;padding:18px;">No laps stored (sync activity details to populate).</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = rec.laps
+      .map(
+        (lap) => `<tr>
+          <td>${lap.lap_index}</td>
+          <td>${escapeHtml(lap.name || `Lap ${lap.lap_index}`)}</td>
+          <td class="num">${fmtNumber((lap.distance || 0) / 1000, 2)} km</td>
+          <td class="num">${fmtDuration(lap.moving_time)}</td>
+          <td class="num">${fmtPaceOrSpeed(lap.average_speed, rec.sport)}</td>
+          <td class="num">${lap.average_heartrate ? `${Math.round(lap.average_heartrate)} bpm` : "—"}</td>
+          <td class="num">${fmtNumber(lap.total_elevation_gain || 0)} m</td>
+        </tr>`
+      )
+      .join("");
+  } else {
+    thead.innerHTML = `<tr><th>km</th><th class="num">Distance</th><th class="num">Moving Time</th><th class="num">Pace / Speed</th><th class="num">Elev. Diff</th><th class="num">Avg HR</th></tr>`;
+    if (!rec.splits_metric || !rec.splits_metric.length) {
+      tbody.innerHTML = `<tr><td colspan="6" class="muted" style="text-align:center;padding:18px;">No metric splits stored.</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = rec.splits_metric
+      .map(
+        (sp) => `<tr>
+          <td>${sp.split}</td>
+          <td class="num">${fmtNumber((sp.distance || 0) / 1000, 2)} km</td>
+          <td class="num">${fmtDuration(sp.moving_time)}</td>
+          <td class="num">${fmtPaceOrSpeed(sp.average_speed, rec.sport)}</td>
+          <td class="num">${sp.elevation_difference !== null ? `${sp.elevation_difference > 0 ? "+" : ""}${Math.round(sp.elevation_difference)} m` : "—"}</td>
+          <td class="num">${sp.average_heartrate ? `${Math.round(sp.average_heartrate)} bpm` : "—"}</td>
+        </tr>`
+      )
+      .join("");
+  }
+}
+
+// ---------- Sync & API Control Panel ----------
+
+async function loadStatus() {
+  const data = await apiGet("/api/status");
+  renderStatus(data);
+}
+
+function setMeter(fillId, pct) {
+  const el = document.getElementById(fillId);
+  const clamped = Math.min(100, Math.max(0, pct));
+  el.style.width = `${clamped}%`;
+  el.classList.remove("fill-green", "fill-amber", "fill-red");
+  if (clamped >= 90) el.classList.add("fill-red");
+  else if (clamped >= 70) el.classList.add("fill-amber");
+  else el.classList.add("fill-green");
+}
+
+function renderStatus(data) {
+  const { archive, auth, sync } = data;
+  const rl = sync.rate_limit || { short_usage: 0, short_limit: 100, daily_usage: 0, daily_limit: 1000 };
+
+  // Sidebar mini quota & status dot
+  document.getElementById("mini-15m").textContent = `${rl.short_usage}/${rl.short_limit}`;
+  document.getElementById("mini-daily").textContent = `${rl.daily_usage}/${rl.daily_limit}`;
+  const dot = document.getElementById("nav-sync-dot");
+  dot.className = "status-dot " + (sync.running ? "running" : sync.phase === "error" ? "err" : sync.phase === "rate_limited" ? "warn" : "ok");
+
+  // Sync hero
+  const badge = document.getElementById("sync-badge");
+  badge.textContent = sync.running ? sync.phase.toUpperCase() : (sync.phase || "IDLE").toUpperCase();
+  badge.className = "badge " + (sync.running ? "badge-cyan" : sync.phase === "error" ? "badge-err" : sync.phase === "rate_limited" ? "badge-warn" : sync.phase === "completed" ? "badge-ok" : "badge-idle");
+
+  document.getElementById("sync-message").textContent = sync.message || "Ready";
+  const tsParts = [];
+  if (sync.last_started_at) tsParts.push(`Last started: ${sync.last_started_at.replace("T", " ").slice(0, 19)} UTC`);
+  if (sync.last_finished_at) tsParts.push(`Finished: ${sync.last_finished_at.replace("T", " ").slice(0, 19)} UTC`);
+  document.getElementById("sync-timestamps").textContent = tsParts.length ? tsParts.join("  •  ") : "No sync executed in this session yet.";
+
+  const countdown = document.getElementById("sync-countdown");
+  if (sync.waiting_seconds && sync.waiting_seconds > 0) {
+    countdown.textContent = `Next quota reset in ${fmtDuration(sync.waiting_seconds)}`;
+    countdown.classList.remove("hidden");
+  } else {
+    countdown.classList.add("hidden");
+  }
+
+  // Buttons
+  document.getElementById("btn-sync-delta").disabled = sync.running;
+  document.getElementById("btn-sync-batch").disabled = sync.running;
+  document.getElementById("btn-sync-summary").disabled = sync.running;
+  document.getElementById("btn-sync-stop").classList.toggle("hidden", !sync.running);
+
+  // Progress
+  const pct = sync.total > 0 ? Math.round((sync.current / sync.total) * 100) : (sync.phase === "completed" ? 100 : 0);
+  document.getElementById("sync-progress-fill").style.width = `${pct}%`;
+  document.getElementById("sync-progress-label").textContent = sync.total > 0 ? `${sync.current}/${sync.total} (${pct}%)` : `${pct}%`;
+
+  // API Quota gauges
+  document.getElementById("quota-15m-text").textContent = `${rl.short_usage} / ${rl.short_limit}`;
+  setMeter("quota-15m-fill", rl.short_limit ? (rl.short_usage / rl.short_limit) * 100 : 0);
+  document.getElementById("quota-daily-text").textContent = `${rl.daily_usage} / ${rl.daily_limit}`;
+  setMeter("quota-daily-fill", rl.daily_limit ? (rl.daily_usage / rl.daily_limit) * 100 : 0);
+
+  // Auth
+  const authBadge = document.getElementById("auth-status-badge");
+  if (auth.authenticated) {
+    authBadge.textContent = "Connected";
+    authBadge.className = "badge badge-ok";
+    document.getElementById("auth-athlete").textContent = auth.athlete_name || String(auth.athlete_id || "Athlete");
+    document.getElementById("auth-expiry").textContent = auth.expires_at ? auth.expires_at.replace("T", " ").slice(0, 19) + " UTC" : "—";
+  } else {
+    authBadge.textContent = "Not Authenticated";
+    authBadge.className = "badge badge-err";
+    document.getElementById("auth-athlete").textContent = "Run `uv run peakpulse auth`";
+    document.getElementById("auth-expiry").textContent = "—";
+  }
+  if (data.data_dir) {
+    document.getElementById("archive-dir").textContent = data.data_dir;
+  }
+
+  // Archive Health
+  const total = archive.total_activities || 0;
+  const detPct = total ? (archive.details_synced / total) * 100 : 0;
+  const strPct = total ? (archive.streams_synced / total) * 100 : 0;
+  document.getElementById("cov-details-text").textContent = `${archive.details_synced} / ${total} (${detPct.toFixed(1)}%)`;
+  document.getElementById("cov-details-fill").style.width = `${detPct}%`;
+  document.getElementById("cov-streams-text").textContent = `${archive.streams_synced} / ${total} (${strPct.toFixed(1)}%)`;
+  document.getElementById("cov-streams-fill").style.width = `${strPct}%`;
+
+  document.getElementById("archive-points").textContent = fmtNumber(archive.total_stream_points);
+  document.getElementById("archive-laps-gear").textContent = `${fmtNumber(archive.laps_count)} / ${fmtNumber(archive.gear_count)}`;
+  document.getElementById("archive-sizes").textContent = `${fmtBytes(archive.db_bytes)} / ${fmtBytes(archive.parquet_bytes)}`;
+  document.getElementById("archive-total-size").textContent = `Total: ${fmtBytes((archive.db_bytes || 0) + (archive.parquet_bytes || 0))}`;
+  document.getElementById("archive-range").textContent = archive.oldest_activity
+    ? `${fmtDateShort(archive.oldest_activity)} → ${fmtDateShort(archive.newest_activity)}`
+    : "—";
+
+  if (data.settings && typeof data.settings.auto_sync_on_startup === "boolean") {
+    const autoChk = document.getElementById("opt-auto-sync");
+    if (autoChk) autoChk.checked = data.settings.auto_sync_on_startup;
+  }
+
+  // Auto-refresh active dashboard view when a background sync finishes
+  if (state.wasSyncRunning && !sync.running) {
+    state.loadedMapFilterKey = null;
+    if (state.view === "monthly") loadMonthly().catch(console.error);
+    else if (state.view === "overview") loadOverview().catch(console.error);
+    else if (state.view === "places") loadPlacesMap().catch(console.error);
+    else if (state.view === "activities") loadActivities().catch(console.error);
+  }
+  state.wasSyncRunning = Boolean(sync.running);
+
+  // Live logs
+  if (sync.logs && sync.logs.length) {
+    const box = document.getElementById("sync-log-console");
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+    box.innerHTML = sync.logs
+      .map((l) => `<div class="log-line log-${l.level}">[${l.timestamp.slice(11, 19)}] ${escapeHtml(l.text)}</div>`)
+      .join("");
+    if (atBottom) box.scrollTop = box.scrollHeight;
+  }
+}
+
+function connectSyncEvents() {
+  if (state.syncEventSource) state.syncEventSource.close();
+  const es = new EventSource("/api/sync/events");
+  es.onmessage = (ev) => {
+    try {
+      const payload = JSON.parse(ev.data);
+      renderStatus(payload);
+    } catch {
+      // Ignore malformed chunk
+    }
+  };
+  state.syncEventSource = es;
+}
+
+async function triggerSync(mode, limit = null) {
+  const wait = document.getElementById("opt-wait-limit").checked;
+  try {
+    await apiPost("/api/sync/start", { mode, limit, wait_on_short_limit: wait });
+    switchView("sync");
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+// ---------- Init ----------
+
+function initApp() {
+  // Attach all UI handlers first so navigation and buttons always work
+  const brandLink = document.getElementById("brand-link");
+  if (brandLink) {
+    brandLink.addEventListener("click", (e) => {
+      e.preventDefault();
+      apiPost("/api/open-repo").catch(() => {
+        window.open("https://github.com/carloaugx/peakpulse", "_blank", "noopener,noreferrer");
+      });
+    });
+  }
+
+  document.getElementById("theme-toggle").addEventListener("click", () => {
+    const current = document.documentElement.getAttribute("data-theme");
+    applyTheme(current === "dark" ? "light" : "dark");
+  });
+
+  document.querySelectorAll(".nav-item").forEach((btn) => {
+    btn.addEventListener("click", () => switchView(btn.dataset.view));
+  });
+
+  document.getElementById("filter-sport").addEventListener("change", (e) => {
+    state.sport = e.target.value;
+    state.page = 0;
+    if (state.view === "overview") loadOverview().catch(console.error);
+    if (state.view === "places") loadPlacesMap().catch(console.error);
+    if (state.view === "activities") loadActivities().catch(console.error);
+  });
+
+  document.getElementById("monthly-sport").addEventListener("change", (e) => {
+    state.monthlySport = e.target.value;
+    loadMonthly().catch(console.error);
+  });
+
+  document.getElementById("filter-month").addEventListener("change", (e) => {
+    state.month = e.target.value;
+    loadMonthly().catch(console.error);
+  });
+
+  document.getElementById("monthly-compare-mode").addEventListener("change", (e) => {
+    state.monthlyCompare = e.target.value;
+    if (state.monthlyData) {
+      renderMonthlyKpis(state.monthlyData);
+      renderMonthlyCharts(state.monthlyData);
+    }
+  });
+
+  document.getElementById("month-prev").addEventListener("click", () => {
+    const idx = state.availableMonths.indexOf(state.month);
+    if (idx >= 0 && idx < state.availableMonths.length - 1) {
+      state.month = state.availableMonths[idx + 1];
+      loadMonthly().catch(console.error);
+    }
+  });
+
+  document.getElementById("month-next").addEventListener("click", () => {
+    const idx = state.availableMonths.indexOf(state.month);
+    if (idx > 0) {
+      state.month = state.availableMonths[idx - 1];
+      loadMonthly().catch(console.error);
+    }
+  });
+
+  document.getElementById("filter-year").addEventListener("change", (e) => {
+    state.year = e.target.value;
+    state.page = 0;
+    if (state.view === "overview") loadOverview().catch(console.error);
+    if (state.view === "places") loadPlacesMap().catch(console.error);
+    if (state.view === "activities") loadActivities().catch(console.error);
+  });
+
+  // Places & Heatmap controls
+  document.querySelectorAll("#map-mode-group .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.mapMode = btn.dataset.mode;
+      document.querySelectorAll("#map-mode-group .seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      if (state.mapData) renderPlacesLayers(state.mapData, false);
+    });
+  });
+
+  document.getElementById("map-basemap").addEventListener("change", (e) => {
+    setPlacesBasemap(e.target.value);
+  });
+
+  document.getElementById("map-colorby").addEventListener("change", (e) => {
+    state.mapColorBy = e.target.value;
+    if (state.mapData) renderPlacesLayers(state.mapData, false);
+  });
+
+  document.getElementById("btn-map-home").addEventListener("click", flyToHomeBase);
+  document.getElementById("btn-map-fit").addEventListener("click", fitAllPlaces);
+
+  document.addEventListener("click", (e) => {
+    const link = e.target.closest("[data-open-activity]");
+    if (!link) return;
+    e.preventDefault();
+    const actId = Number(link.getAttribute("data-open-activity"));
+    if (actId) {
+      switchView("activities");
+      openActivityDetail(actId);
+    }
+  });
+
+  let searchTimer = null;
+  document.getElementById("activity-search").addEventListener("input", (e) => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      state.search = e.target.value;
+      state.page = 0;
+      loadActivities().catch(console.error);
+    }, 250);
+  });
+
+  document.getElementById("filter-races-only").addEventListener("change", (e) => {
+    state.racesOnly = e.target.checked;
+    state.page = 0;
+    loadActivities().catch(console.error);
+  });
+
+  // Dual-handle distance slider
+  let distTimer = null;
+  const onDistInput = (changed) => {
+    const minEl = document.getElementById("dist-min");
+    const maxEl = document.getElementById("dist-max");
+    let vMin = Number(minEl.value);
+    let vMax = Number(maxEl.value);
+    if (vMin > vMax) {
+      if (changed === "min") vMin = vMax;
+      else vMax = vMin;
+    }
+    state.distMinKm = vMin > 0 ? vMin : null;
+    state.distMaxKm = vMax < state.distAvailableMaxKm ? vMax : null;
+    syncDistanceSliderUI();
+    clearTimeout(distTimer);
+    distTimer = setTimeout(() => {
+      state.page = 0;
+      loadActivities().catch(console.error);
+    }, 180);
+  };
+  document.getElementById("dist-min").addEventListener("input", () => onDistInput("min"));
+  document.getElementById("dist-max").addEventListener("input", () => onDistInput("max"));
+  document.getElementById("dist-reset-btn").addEventListener("click", () => {
+    state.distMinKm = null;
+    state.distMaxKm = null;
+    state.page = 0;
+    syncDistanceSliderUI();
+    loadActivities().catch(console.error);
+  });
+
+  document.querySelectorAll("#activities-thead-row th.sortable").forEach((th) => {
+    th.addEventListener("click", () => {
+      const col = th.dataset.sort;
+      if (state.sortBy === col) {
+        state.sortDir = state.sortDir === "desc" ? "asc" : "desc";
+      } else {
+        state.sortBy = col;
+        state.sortDir = (col === "name" || col === "city" || col === "sport") ? "asc" : "desc";
+      }
+      state.page = 0;
+      loadActivities().catch(console.error);
+    });
+  });
+
+  document.getElementById("page-prev").addEventListener("click", () => {
+    if (state.page > 0) {
+      state.page--;
+      loadActivities().catch(console.error);
+    }
+  });
+  document.getElementById("page-next").addEventListener("click", () => {
+    state.page++;
+    loadActivities().catch(console.error);
+  });
+
+  document.getElementById("back-to-activities").addEventListener("click", closeActivityDetail);
+
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.detailTab = btn.dataset.tab;
+      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      renderDetailTable();
+    });
+  });
+
+  document.getElementById("opt-auto-sync").addEventListener("change", async (e) => {
+    try {
+      await apiPost("/api/settings", { auto_sync_on_startup: e.target.checked });
+    } catch (err) {
+      alert(err.message);
+    }
+  });
+
+  document.getElementById("btn-sync-delta").addEventListener("click", () => triggerSync("delta"));
+  document.getElementById("btn-sync-batch").addEventListener("click", () => triggerSync("delta", 25));
+  document.getElementById("btn-sync-summary").addEventListener("click", () => triggerSync("summary_only"));
+  document.getElementById("btn-sync-stop").addEventListener("click", async () => {
+    try {
+      await apiPost("/api/sync/stop");
+    } catch (err) {
+      alert(err.message);
+    }
+  });
+
+  const savedTheme = safeStorageGet("peakpulse-theme", "light");
+  applyTheme(savedTheme);
+
+  document.getElementById("monthly-topbar-controls").style.display = "flex";
+  document.getElementById("filter-sport").style.display = "none";
+  document.getElementById("filter-year").style.display = "none";
+  loadMonthly().catch(console.error);
+  // Preload global year/sport filter options in background for other tabs
+  apiGet("/api/overview")
+    .then((d) => {
+      state.overviewData = d;
+      populateFilterDropdowns(d.filters);
+    })
+    .catch(() => {});
+  loadStatus().catch(console.error);
+  connectSyncEvents();
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", initApp);
+} else {
+  initApp();
+}
