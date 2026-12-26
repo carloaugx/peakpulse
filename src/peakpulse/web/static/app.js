@@ -7,7 +7,7 @@ const state = {
   year: "",
   month: "",
   monthlySport: "All",
-  monthlyCompare: "none",
+  monthlyCompare: "prev",
   availableMonths: [],
   search: "",
   racesOnly: false,
@@ -33,7 +33,15 @@ const state = {
   mapColorBy: "glow",
   placeResolveRunId: 0,
   tableCityResolveRunId: 0,
-  reqSeq: { overview: 0, monthly: 0, places: 0, activities: 0 },
+  reqSeq: { overview: 0, monthly: 0, places: 0, activities: 0, records: 0, insights: 0 },
+  recordsSport: "",
+  recordsData: null,
+  recordsExpandedDists: {},
+  insightsSport: "All",
+  insightsData: null,
+  insightsSelectedId: null,
+  insightsGenerating: false,
+  insightProviders: [],
   placeMarkersByRank: {},
   detailRecord: null,
   detailStreams: null,
@@ -255,6 +263,15 @@ async function apiPost(url, body = {}) {
   return res.json();
 }
 
+async function apiDelete(url) {
+  const res = await fetch(url, { method: "DELETE" });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || res.statusText);
+  }
+  return res.json();
+}
+
 // ---------- Navigation ----------
 
 const VIEW_META = {
@@ -262,6 +279,8 @@ const VIEW_META = {
   monthly: ["Monthly", "Current month progress vs previous month & last year"],
   places: ["Places & Heatmap", "Explore every route, hotspot, and region you have visited"],
   activities: ["Activities", "Browse all sessions, GPS routes, and per-second telemetry"],
+  records: ["Records & Personal Bests", "All-time and yearly PRs, best efforts, and top achievements by sport"],
+  insights: ["AI Coach Insights", "Manual AI coaching feedback across 7-day, 30-day, and 365-day training windows"],
   sync: ["Sync & API Control Panel", "Incremental Strava sync, rate limits, and archive health"],
 };
 
@@ -280,10 +299,15 @@ function switchView(viewName) {
   const filters = document.getElementById("global-filters");
   filters.style.visibility = viewName === "sync" ? "hidden" : "visible";
   const isMonthly = viewName === "monthly";
-  const showGlobalSelects = !isMonthly && viewName !== "sync";
+  const isInsights = viewName === "insights";
+  const isRecords = viewName === "records";
+  const showGlobalSport = !isMonthly && !isInsights && !isRecords && viewName !== "sync";
+  const showGlobalYear = !isMonthly && !isInsights && viewName !== "sync";
   document.getElementById("monthly-topbar-controls").style.display = isMonthly ? "flex" : "none";
-  document.getElementById("filter-sport").style.display = showGlobalSelects ? "" : "none";
-  document.getElementById("filter-year").style.display = showGlobalSelects ? "" : "none";
+  document.getElementById("insights-topbar-controls").style.display = isInsights ? "flex" : "none";
+  document.getElementById("records-topbar-controls").style.display = isRecords ? "flex" : "none";
+  document.getElementById("filter-sport").style.display = showGlobalSport ? "" : "none";
+  document.getElementById("filter-year").style.display = showGlobalYear ? "" : "none";
 
   if (viewName === "overview") {
     loadOverview().catch(console.error);
@@ -302,6 +326,10 @@ function switchView(viewName) {
   } else if (viewName === "activities") {
     closeActivityDetail();
     loadActivities().catch(console.error);
+  } else if (viewName === "records") {
+    loadRecords().catch(console.error);
+  } else if (viewName === "insights") {
+    loadInsights().catch(console.error);
   } else if (viewName === "sync") {
     loadStatus().catch(console.error);
   }
@@ -500,6 +528,11 @@ function renderOverviewCharts(data) {
   });
 
   // 4. Sport Breakdown
+  const sportsHint = document.getElementById("overview-sports-hint");
+  if (sportsHint) {
+    const scopeLabel = data.filters.year ? String(data.filters.year) : "All Years";
+    sportsHint.textContent = `Share of activities (${scopeLabel})`;
+  }
   const sportsChart = getChart("chart-sports");
   const palette = [c.orange, c.cyan, "#6366f1", "#10b981", "#f59e0b", "#ec4899"];
   sportsChart.setOption({
@@ -525,53 +558,47 @@ function renderOverviewCharts(data) {
     ],
   });
 
-  // 5. Recent Speed & HR Trend
-  const trendChart = getChart("chart-trend");
-  trendChart.setOption({
+  // 5. Annual Relative Effort (Monthly Load + 3-Month Trend)
+  const re = data.relative_effort || { year: hmYear, total_effort: 0, source: "", months: [] };
+  const effortHint = document.getElementById("overview-effort-hint");
+  if (effortHint) {
+    effortHint.textContent = `${re.year} · Total: ${fmtNumber(re.total_effort)} (${re.source})`;
+  }
+  const effortChart = getChart("chart-effort");
+  effortChart.setOption({
     tooltip: axisTooltip(c),
     legend: { top: 0, textStyle: { color: c.muted } },
-    grid: { left: 46, right: 48, top: 36, bottom: 28 },
+    grid: { left: 48, right: 20, top: 36, bottom: 28 },
     xAxis: {
       type: "category",
-      data: data.trend.map((t) => t.date),
+      data: (re.months || []).map((m) => m.label),
       axisLabel: { color: c.muted, fontSize: 11 },
       axisLine: { lineStyle: { color: c.grid } },
     },
-    yAxis: [
-      {
-        type: "value",
-        name: "km/h",
-        nameTextStyle: { color: c.muted },
-        axisLabel: { color: c.muted },
-        splitLine: { lineStyle: { color: c.grid, type: "dashed" } },
-      },
-      {
-        type: "value",
-        name: "bpm",
-        nameTextStyle: { color: c.muted },
-        axisLabel: { color: c.muted },
-        splitLine: { show: false },
-      },
-    ],
+    yAxis: {
+      type: "value",
+      name: "effort",
+      nameTextStyle: { color: c.muted },
+      axisLabel: { color: c.muted },
+      splitLine: { lineStyle: { color: c.grid, type: "dashed" } },
+    },
     series: [
       {
-        name: "Avg Speed (km/h)",
-        type: "line",
-        smooth: true,
-        symbolSize: 5,
-        data: data.trend.map((t) => t.speed_kmh),
-        itemStyle: { color: c.orange },
-        lineStyle: { width: 2, color: c.orange },
+        name: "Relative Effort",
+        type: "bar",
+        barMaxWidth: 32,
+        data: (re.months || []).map((m) => m.effort),
+        itemStyle: { color: c.orange, borderRadius: [5, 5, 0, 0] },
       },
       {
-        name: "Avg HR (bpm)",
+        name: "3-Month Trend",
         type: "line",
-        yAxisIndex: 1,
         smooth: true,
-        symbolSize: 5,
-        data: data.trend.map((t) => t.avg_hr),
+        connectNulls: true,
+        symbolSize: 6,
+        data: (re.months || []).map((m) => m.rolling_3m),
         itemStyle: { color: c.cyan },
-        lineStyle: { width: 2, color: c.cyan },
+        lineStyle: { width: 2.4, color: c.cyan },
       },
     ],
   });
@@ -677,6 +704,84 @@ function renderMonthlyKpis(data) {
   document.getElementById("m-kpi-hr-delta").textContent = refKpis.avg_hr
     ? `${refLabel}: ${refKpis.avg_hr} bpm`
     : `No HR data in ${refLabel}`;
+}
+
+function fmtZoneDuration(seconds) {
+  if (!seconds || seconds <= 0) return "0m";
+  const s = Math.round(seconds);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
+  if (m > 0) return `${m}m`;
+  return `${s}s`;
+}
+
+function renderMonthlyHrZones(hrZones) {
+  const badge = document.getElementById("m-zones-badge");
+  const body = document.getElementById("m-zones-body");
+  if (!badge || !body) return;
+
+  if (!hrZones || !hrZones.total_seconds) {
+    badge.className = "badge badge-idle";
+    badge.textContent = "No HR data";
+    body.innerHTML = `<div class="hr-zones-empty muted">No heart rate data available for this month.</div>`;
+    return;
+  }
+
+  const pol = hrZones.polarization || { easy_pct: 0, tempo_pct: 0, hard_pct: 0 };
+  const intensityPct = Math.max(0, 100 - pol.easy_pct);
+  let badgeTone = "badge-cyan";
+  if (pol.easy_pct >= 70) badgeTone = "badge-ok";
+  else if (pol.tempo_pct >= 35) badgeTone = "badge-warn";
+
+  badge.className = `badge ${badgeTone}`;
+  badge.textContent = `${pol.easy_pct}% Easy · ${pol.tempo_pct}% Tempo · ${pol.hard_pct}% Hard`;
+
+  const stackedSegs = (hrZones.zones || [])
+    .filter((z) => z.pct > 0)
+    .map(
+      (z) =>
+        `<div class="hr-zones-stacked-seg" style="width:${z.pct}%;background:${z.color}" title="${z.zone} ${z.name} (${z.bpm_range}): ${fmtZoneDuration(z.seconds)} (${z.pct}%)"></div>`
+    )
+    .join("");
+
+  const rowsHtml = (hrZones.zones || [])
+    .map(
+      (z) => `
+      <div class="hr-zone-row">
+        <div class="hr-zone-label">
+          <span class="hr-zone-code">${escapeHtml(z.zone)}</span>
+          <span class="hr-zone-name">${escapeHtml(z.name)}</span>
+          <span class="hr-zone-bpm">${escapeHtml(z.bpm_range)}</span>
+        </div>
+        <div class="hr-zone-track">
+          <div class="hr-zone-fill" style="width:${Math.min(100, z.pct)}%;background:${z.color}"></div>
+        </div>
+        <div class="hr-zone-val">
+          <strong>${fmtZoneDuration(z.seconds)}</strong> (${Math.round(z.pct)}%)
+        </div>
+      </div>`
+    )
+    .join("");
+
+  const srcParts = [];
+  if (hrZones.stream_sessions > 0) srcParts.push(`${hrZones.stream_sessions} per-sec streams`);
+  if (hrZones.fallback_sessions > 0) srcParts.push(`${hrZones.fallback_sessions} avg HR`);
+
+  body.innerHTML = `
+    <div class="hr-zones-stacked-wrap">
+      <div class="hr-zones-stacked">${stackedSegs}</div>
+      <div class="hr-zones-split-labels">
+        <span>Z1–Z2 Aerobic Base (${pol.easy_pct}%)</span>
+        <span>Z3–Z5 Intensity (${intensityPct}%)</span>
+      </div>
+    </div>
+    <div class="hr-zones-rows">${rowsHtml}</div>
+    <div class="hr-zones-footer">
+      <span>Max HR ref: <strong>${hrZones.max_hr_ref} bpm</strong></span>
+      <span>${fmtZoneDuration(hrZones.total_seconds)} tracked · ${srcParts.join(" + ")}</span>
+    </div>
+  `;
 }
 
 function renderMonthlyCharts(data) {
@@ -806,54 +911,8 @@ function renderMonthlyCharts(data) {
     ],
   });
 
-  // 3. Weekly Breakdown
-  const weeklyChart = getChart("chart-m-weekly");
-  weeklyChart.setOption({
-    tooltip: axisTooltip(c),
-    legend: { top: 0, textStyle: { color: c.muted } },
-    grid: { left: 48, right: 44, top: 36, bottom: 28 },
-    xAxis: {
-      type: "category",
-      data: data.weekly.map((w) => w.week),
-      axisLabel: { color: c.muted, fontSize: 11 },
-      axisLine: { lineStyle: { color: c.grid } },
-    },
-    yAxis: [
-      {
-        type: "value",
-        name: "km",
-        nameTextStyle: { color: c.muted },
-        axisLabel: { color: c.muted },
-        splitLine: { lineStyle: { color: c.grid, type: "dashed" } },
-      },
-      {
-        type: "value",
-        name: "sessions",
-        minInterval: 1,
-        nameTextStyle: { color: c.muted },
-        axisLabel: { color: c.muted },
-        splitLine: { show: false },
-      },
-    ],
-    series: [
-      {
-        name: "Distance (km)",
-        type: "bar",
-        barMaxWidth: 40,
-        data: data.weekly.map((w) => w.distance_km),
-        itemStyle: { color: c.orange, borderRadius: [5, 5, 0, 0] },
-      },
-      {
-        name: "Sessions",
-        type: "line",
-        yAxisIndex: 1,
-        symbolSize: 7,
-        data: data.weekly.map((w) => w.count),
-        itemStyle: { color: c.cyan },
-        lineStyle: { color: c.cyan, width: 2.2 },
-      },
-    ],
-  });
+  // 3. Heart Rate Zones (Z1-Z5) & Polarization
+  renderMonthlyHrZones(data.hr_zones);
 
   // 4. Session Speed & HR
   const chronological = [...(data.sessions || [])].reverse();
@@ -1846,6 +1905,8 @@ function renderStatus(data) {
     else if (state.view === "overview") loadOverview().catch(console.error);
     else if (state.view === "places") loadPlacesMap().catch(console.error);
     else if (state.view === "activities") loadActivities().catch(console.error);
+    else if (state.view === "records") loadRecords().catch(console.error);
+    else if (state.view === "insights") loadInsights().catch(console.error);
   }
   state.wasSyncRunning = Boolean(sync.running);
 
@@ -1884,6 +1945,711 @@ async function triggerSync(mode, limit = null) {
   }
 }
 
+// ---------- Personal Bests & Records ----------
+
+function fmtDeltaSeconds(sec) {
+  if (sec === null || sec === undefined) return "—";
+  if (sec === 0) return "PR";
+  const sign = sec > 0 ? "+" : "-";
+  const abs = Math.abs(Math.round(sec));
+  const h = Math.floor(abs / 3600);
+  const m = Math.floor((abs % 3600) / 60);
+  const s = abs % 60;
+  if (h > 0) return `${sign}${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  return `${sign}${m}:${String(s).padStart(2, "0")}`;
+}
+
+function populateRecordsSportDropdown(sports, selectedSport) {
+  const sel = document.getElementById("records-sport");
+  if (!sel) return;
+  sel.innerHTML = "";
+  (sports || []).forEach((sp) => {
+    const opt = document.createElement("option");
+    opt.value = sp;
+    opt.textContent = sp;
+    sel.appendChild(opt);
+  });
+  if (selectedSport && (sports || []).includes(selectedSport)) {
+    state.recordsSport = selectedSport;
+    sel.value = selectedSport;
+  } else if (sports && sports.length > 0) {
+    state.recordsSport = sports[0];
+    sel.value = sports[0];
+  }
+}
+
+async function loadRecords() {
+  const seq = ++state.reqSeq.records;
+  const params = new URLSearchParams();
+  if (state.recordsSport) params.set("sport", state.recordsSport);
+  if (state.year) params.set("year", state.year);
+
+  const data = await apiGet(`/api/records?${params.toString()}`);
+  if (seq !== state.reqSeq.records) return;
+  state.recordsData = data;
+  populateRecordsSportDropdown(data.filters.available_sports, data.filters.sport);
+  populateFilterDropdowns(data.filters);
+  renderRecordsCards(data);
+  renderBestEffortsTable(data);
+}
+
+function renderRecordsCards(data) {
+  const grid = document.getElementById("records-session-grid");
+  if (!grid) return;
+  const sr = data.session_records || {};
+  const vr = data.volume_records || {};
+  const cards = [];
+
+  if (sr.longest_distance) {
+    const r = sr.longest_distance;
+    cards.push({
+      label: "Longest Distance",
+      badge: r.sport,
+      value: `${fmtNumber(r.distance_km, 2)} km`,
+      accent: "accent-orange",
+      sub: r.name,
+      meta: `${r.date} · ${fmtDuration(r.moving_time)}`,
+      actId: r.activity_id,
+    });
+  }
+  if (sr.longest_duration) {
+    const r = sr.longest_duration;
+    cards.push({
+      label: "Longest Duration",
+      badge: r.sport,
+      value: fmtDuration(r.moving_time),
+      accent: "",
+      sub: r.name,
+      meta: `${r.date} · ${fmtNumber(r.distance_km, 1)} km`,
+      actId: r.activity_id,
+    });
+  }
+  if (sr.biggest_climb) {
+    const r = sr.biggest_climb;
+    cards.push({
+      label: "Biggest Climb",
+      badge: r.sport,
+      value: `${fmtNumber(r.elevation_m)} m`,
+      accent: "",
+      sub: r.name,
+      meta: `${r.date} · ${fmtNumber(r.distance_km, 1)} km`,
+      actId: r.activity_id,
+    });
+  }
+  if (sr.fastest_session) {
+    const r = sr.fastest_session;
+    cards.push({
+      label: "Fastest Session",
+      badge: r.sport,
+      value: fmtPaceOrSpeed(r.average_speed, r.sport),
+      accent: "accent-cyan",
+      sub: r.name,
+      meta: `${r.date} · ${fmtNumber(r.distance_km, 1)} km`,
+      actId: r.activity_id,
+    });
+  }
+  if (sr.highest_effort) {
+    const r = sr.highest_effort;
+    cards.push({
+      label: "Highest Relative Effort",
+      badge: r.sport,
+      value: fmtNumber(r.suffer_score, 0),
+      accent: "accent-orange",
+      sub: r.name,
+      meta: `${r.date} · ${fmtDuration(r.moving_time)}`,
+      actId: r.activity_id,
+    });
+  } else if (sr.highest_power) {
+    const r = sr.highest_power;
+    cards.push({
+      label: "Highest Power",
+      badge: r.sport,
+      value: `${fmtNumber(r.watts, 0)} W`,
+      accent: "accent-cyan",
+      sub: r.name,
+      meta: `${r.date} · ${fmtDuration(r.moving_time)}`,
+      actId: r.activity_id,
+    });
+  }
+  if (vr.best_month) {
+    const m = vr.best_month;
+    cards.push({
+      label: "Best Month",
+      badge: `${m.sessions} sess`,
+      value: `${fmtNumber(m.distance_km, 1)} km`,
+      accent: "",
+      sub: fmtMonthLabel(m.month),
+      meta: `${fmtNumber(m.moving_hours, 1)} h · ${fmtNumber(m.elevation_m)} m elev`,
+      actId: null,
+    });
+  }
+  if (vr.best_week) {
+    const w = vr.best_week;
+    cards.push({
+      label: "Best Week",
+      badge: `${w.sessions} sess`,
+      value: `${fmtNumber(w.distance_km, 1)} km`,
+      accent: "",
+      sub: `Week of ${w.week_start}`,
+      meta: `${fmtNumber(w.moving_hours, 1)} h moving time`,
+      actId: null,
+    });
+  }
+  if (vr.longest_streak) {
+    const st = vr.longest_streak;
+    cards.push({
+      label: "Longest Streak",
+      badge: "Days",
+      value: `${st.days} ${st.days === 1 ? "day" : "days"}`,
+      accent: "accent-cyan",
+      sub: `${st.start_date} → ${st.end_date}`,
+      meta: "Consecutive active days",
+      actId: null,
+    });
+  }
+
+  if (!cards.length) {
+    grid.innerHTML = `<div class="card records-empty muted" style="grid-column:1/-1;">No activities found for this filter.</div>`;
+    return;
+  }
+
+  grid.innerHTML = cards
+    .map((c) => {
+      const clickAttr = c.actId ? `data-open-activity="${c.actId}"` : "";
+      const clickClass = c.actId ? "record-card-clickable" : "";
+      return `
+        <div class="card record-card ${clickClass}" ${clickAttr} ${c.actId ? 'title="Click to open activity telemetry"' : ""}>
+          <div class="record-card-top">
+            <span class="kpi-label">${escapeHtml(c.label)}</span>
+            <span class="badge badge-idle">${escapeHtml(c.badge)}</span>
+          </div>
+          <strong class="record-card-val ${c.accent}">${escapeHtml(c.value)}</strong>
+          <div class="record-card-sub">${escapeHtml(c.sub)}</div>
+          <div class="record-card-meta">${escapeHtml(c.meta)}</div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderBestEffortsTable(data) {
+  const efforts = data.best_efforts || [];
+  const hasYear = Boolean(data.filters?.year);
+  const yearLabel = data.filters?.year ? String(data.filters.year) : "All-Time";
+
+  const hint = document.getElementById("records-efforts-hint");
+  const emptyEl = document.getElementById("records-efforts-empty");
+  const wrapEl = document.getElementById("records-efforts-table-wrap");
+  const thead = document.getElementById("records-efforts-thead");
+  const tbody = document.getElementById("records-efforts-tbody");
+
+  hint.textContent = hasYear
+    ? `${yearLabel} best vs All-Time PR · Click a row to expand Top 3`
+    : `All-Time PRs (${efforts.length} distances) · Click a row to expand Top 3`;
+
+  if (!efforts.length) {
+    emptyEl.classList.remove("hidden");
+    wrapEl.classList.add("hidden");
+    return;
+  }
+  emptyEl.classList.add("hidden");
+  wrapEl.classList.remove("hidden");
+
+  if (hasYear) {
+    thead.innerHTML = `
+      <th>Distance</th>
+      <th class="num">${escapeHtml(yearLabel)} Best</th>
+      <th class="num">Pace</th>
+      <th class="num">All-Time PR</th>
+      <th class="num">Gap</th>
+      <th>Activity</th>
+      <th>Date</th>
+      <th class="num">Podium</th>
+    `;
+  } else {
+    thead.innerHTML = `
+      <th>Distance</th>
+      <th class="num">All-Time PR</th>
+      <th class="num">Pace</th>
+      <th>Activity</th>
+      <th>Date</th>
+      <th class="num">Podium</th>
+    `;
+  }
+
+  const colSpan = hasYear ? 8 : 6;
+  const medals = ["#1", "#2", "#3"];
+  const rows = [];
+
+  efforts.forEach((ef) => {
+    const key = ef.distance_name;
+    const expanded = Boolean(state.recordsExpandedDists[key]);
+    const pb = ef.period_best;
+    const atb = ef.all_time_best;
+    const active = pb || atb;
+    const paceStr = pb ? fmtPaceOrSpeed(pb.speed_mps, pb.sport || "Run") : "—";
+
+    let gapBadge = `<span class="muted">—</span>`;
+    if (hasYear && pb) {
+      if (ef.is_all_time_pr) {
+        gapBadge = `<span class="badge badge-ok">ALL-TIME PR</span>`;
+      } else {
+        gapBadge = `<span class="badge badge-idle">${escapeHtml(fmtDeltaSeconds(ef.delta_sec))}</span>`;
+      }
+    }
+
+    const actCell = pb
+      ? `<a href="#" class="effort-link" data-open-activity="${pb.activity_id}">${escapeHtml(pb.activity_name)}</a>`
+      : `<span class="muted">No effort in ${escapeHtml(yearLabel)}</span>`;
+    const dateCell = pb ? escapeHtml(pb.date) : "—";
+
+    const podiumSource = hasYear ? (ef.top3.length ? ef.top3 : ef.all_time_top3) : ef.all_time_top3;
+    const btnLabel = expanded ? "Hide ▲" : `Top ${podiumSource.length} ▾`;
+
+    if (hasYear) {
+      rows.push(`
+        <tr class="effort-main-row" data-toggle-effort="${escapeHtml(key)}">
+          <td><strong>${escapeHtml(ef.distance_name)}</strong></td>
+          <td class="num"><strong>${pb ? fmtDuration(pb.elapsed_time) : "—"}</strong></td>
+          <td class="num">${escapeHtml(paceStr)}</td>
+          <td class="num muted">${fmtDuration(atb.elapsed_time)}</td>
+          <td class="num">${gapBadge}</td>
+          <td>${actCell}</td>
+          <td>${dateCell}</td>
+          <td class="num"><button type="button" class="effort-expand-btn" data-toggle-effort="${escapeHtml(key)}">${btnLabel}</button></td>
+        </tr>
+      `);
+    } else {
+      rows.push(`
+        <tr class="effort-main-row" data-toggle-effort="${escapeHtml(key)}">
+          <td><strong>${escapeHtml(ef.distance_name)}</strong></td>
+          <td class="num"><strong class="accent-orange">${fmtDuration(atb.elapsed_time)}</strong></td>
+          <td class="num">${escapeHtml(fmtPaceOrSpeed(atb.speed_mps, atb.sport || "Run"))}</td>
+          <td><a href="#" class="effort-link" data-open-activity="${atb.activity_id}">${escapeHtml(atb.activity_name)}</a></td>
+          <td>${escapeHtml(atb.date)}</td>
+          <td class="num"><button type="button" class="effort-expand-btn" data-toggle-effort="${escapeHtml(key)}">${btnLabel}</button></td>
+        </tr>
+      `);
+    }
+
+    if (expanded) {
+      const podiumTitle = hasYear && !ef.top3.length ? `All-Time Top ${podiumSource.length}` : `${yearLabel} Top ${podiumSource.length}`;
+      const itemsHtml = podiumSource
+        .map(
+          (p, idx) => `
+          <div class="effort-podium-item">
+            <div class="effort-podium-left">
+              <span class="badge ${idx === 0 ? "badge-sport" : "badge-idle"} effort-medal">${medals[idx] || `#${idx + 1}`}</span>
+              <span class="effort-podium-time">${fmtDuration(p.elapsed_time)}</span>
+              <span class="effort-podium-pace">${escapeHtml(fmtPaceOrSpeed(p.speed_mps, p.sport || "Run"))}</span>
+              <a href="#" class="effort-link" data-open-activity="${p.activity_id}">${escapeHtml(p.activity_name)}</a>
+            </div>
+            <div class="effort-podium-right">
+              <span>${escapeHtml(p.date)}</span>
+              ${p.activity_id === atb.activity_id ? '<span class="badge badge-ok">All-Time PR</span>' : ""}
+            </div>
+          </div>`
+        )
+        .join("");
+
+      rows.push(`
+        <tr class="effort-podium-row">
+          <td colspan="${colSpan}">
+            <div class="card-hint" style="margin-bottom:6px;">${escapeHtml(ef.distance_name)} · ${escapeHtml(podiumTitle)}</div>
+            <div class="effort-podium-list">${itemsHtml}</div>
+          </td>
+        </tr>
+      `);
+    }
+  });
+
+  tbody.innerHTML = rows.join("");
+  tbody.querySelectorAll("[data-toggle-effort]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      if (e.target.closest("[data-open-activity]")) return;
+      e.stopPropagation();
+      const dist = el.getAttribute("data-toggle-effort");
+      if (!dist) return;
+      state.recordsExpandedDists[dist] = !state.recordsExpandedDists[dist];
+      renderBestEffortsTable(state.recordsData);
+    });
+  });
+}
+
+// ---------- AI Coach Insights ----------
+
+function fmtDateTimeLocal(iso) {
+  if (!iso) return "—";
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso.slice(0, 16).replace("T", " ");
+  return dt.toLocaleString("en-GB", {
+    year: "numeric",
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function populateInsightsSportDropdown(sports) {
+  const sel = document.getElementById("insights-sport");
+  if (!sel) return;
+  sel.innerHTML = `<option value="All">All Sports</option>`;
+  (sports || []).forEach((sp) => {
+    const opt = document.createElement("option");
+    opt.value = sp;
+    opt.textContent = sp;
+    sel.appendChild(opt);
+  });
+  if (state.insightsSport !== "All" && !(sports || []).includes(state.insightsSport)) {
+    state.insightsSport = "All";
+  }
+  sel.value = state.insightsSport;
+}
+
+function renderInsightProviders(providers) {
+  state.insightProviders = providers || [];
+  const provSel = document.getElementById("insight-provider");
+  const notice = document.getElementById("insight-provider-notice");
+  const genBtn = document.getElementById("btn-insight-generate");
+
+  const configured = state.insightProviders.filter((p) => p.configured);
+  provSel.innerHTML = "";
+  state.insightProviders.forEach((p) => {
+    const opt = document.createElement("option");
+    opt.value = p.id;
+    opt.textContent = p.configured ? p.label : `${p.label} (no key)`;
+    opt.disabled = !p.configured;
+    provSel.appendChild(opt);
+  });
+
+  if (configured.length === 0) {
+    notice.innerHTML =
+      "No AI API key detected in <code>.env</code>. Add <code>GEMINI_API_KEY</code>, " +
+      "<code>OPENAI_API_KEY</code>, or <code>ANTHROPIC_API_KEY</code> to <code>.env</code> " +
+      "and restart PeakPulse to enable AI coaching.";
+    notice.classList.remove("hidden");
+    genBtn.disabled = true;
+    syncInsightModelSelect();
+    return;
+  }
+
+  notice.classList.add("hidden");
+  const savedProv = safeStorageGet("peakpulse-insight-provider", "");
+  const chosen = configured.find((p) => p.id === savedProv) || configured[0];
+  provSel.value = chosen.id;
+  syncInsightModelSelect();
+  updateGenerateButtonState();
+}
+
+function syncInsightModelSelect() {
+  const provId = document.getElementById("insight-provider").value;
+  const modelSel = document.getElementById("insight-model");
+  const spec = state.insightProviders.find((p) => p.id === provId);
+  modelSel.innerHTML = "";
+  if (!spec) {
+    modelSel.disabled = true;
+    return;
+  }
+  modelSel.disabled = !spec.configured;
+  (spec.models || []).forEach((m) => {
+    const opt = document.createElement("option");
+    opt.value = m;
+    opt.textContent = m;
+    modelSel.appendChild(opt);
+  });
+  const savedModel = safeStorageGet(`peakpulse-insight-model-${provId}`, "");
+  modelSel.value = spec.models.includes(savedModel) ? savedModel : spec.default_model;
+}
+
+function updateGenerateButtonState() {
+  const genBtn = document.getElementById("btn-insight-generate");
+  const hasConfigured = state.insightProviders.some((p) => p.configured);
+  const hasActivities = (state.insightsData?.context?.total_activities_all_time || 0) > 0;
+  genBtn.disabled = state.insightsGenerating || !hasConfigured || !hasActivities;
+  genBtn.textContent = state.insightsGenerating ? "Analyzing..." : "Generate Coach Insight";
+}
+
+function renderInsightHorizons(context) {
+  const sport = context.sport;
+  const k7 = context.windows.last_7d.kpis;
+  const k30 = context.windows.last_30d.kpis;
+  const kPrev30 = context.windows.last_30d.prev_30d_kpis;
+  const k365 = context.windows.last_365d.kpis;
+
+  document.getElementById("ins-7d-sessions").textContent = `${k7.sessions} ${k7.sessions === 1 ? "session" : "sessions"}`;
+  document.getElementById("ins-7d-dist").textContent = `${fmtNumber(k7.distance_km, 1)} km`;
+  document.getElementById("ins-7d-meta").textContent = `${fmtNumber(k7.moving_hours, 1)} h · ${fmtNumber(k7.elevation_m)} m elev`;
+  document.getElementById("ins-7d-perf").textContent =
+    `Pace/Speed: ${fmtPaceOrSpeed(k7.avg_speed_mps, sport)} · Avg HR: ${k7.avg_hr ? `${k7.avg_hr} bpm` : "—"}`;
+
+  let delta30 = "—";
+  if (kPrev30.distance_km > 0) {
+    const pct = Math.round(((k30.distance_km - kPrev30.distance_km) / kPrev30.distance_km) * 100);
+    delta30 = `${pct >= 0 ? "+" : ""}${pct}%`;
+  } else if (k30.distance_km > 0) {
+    delta30 = "new";
+  }
+  document.getElementById("ins-30d-sessions").textContent = `${k30.sessions} ${k30.sessions === 1 ? "session" : "sessions"}`;
+  document.getElementById("ins-30d-dist").textContent = `${fmtNumber(k30.distance_km, 1)} km`;
+  document.getElementById("ins-30d-meta").textContent = `${fmtNumber(k30.moving_hours, 1)} h · ${fmtNumber(k30.elevation_m)} m elev`;
+  document.getElementById("ins-30d-perf").textContent =
+    `vs prev 30d: ${delta30} · Avg HR: ${k30.avg_hr ? `${k30.avg_hr} bpm` : "—"}`;
+
+  document.getElementById("ins-365d-sessions").textContent = `${k365.sessions} ${k365.sessions === 1 ? "session" : "sessions"}`;
+  document.getElementById("ins-365d-dist").textContent = `${fmtNumber(k365.distance_km, 1)} km`;
+  document.getElementById("ins-365d-meta").textContent = `${fmtNumber(k365.moving_hours, 1)} h · ${fmtNumber(k365.elevation_m)} m elev`;
+  document.getElementById("ins-365d-perf").textContent =
+    `Longest: ${k365.longest_km ? `${fmtNumber(k365.longest_km, 1)} km` : "—"} · Avg HR: ${k365.avg_hr ? `${k365.avg_hr} bpm` : "—"}`;
+}
+
+function renderInsightHistorySelect(history) {
+  const sel = document.getElementById("insight-history-select");
+  sel.innerHTML = "";
+  (history || []).forEach((item, idx) => {
+    const opt = document.createElement("option");
+    opt.value = String(item.id);
+    const latestTag = idx === 0 ? " (Latest)" : "";
+    opt.textContent = `${fmtDateTimeLocal(item.generated_at)} · ${item.model}${latestTag}`;
+    sel.appendChild(opt);
+  });
+  if (history && history.length > 0) {
+    const exists = history.some((h) => h.id === state.insightsSelectedId);
+    if (!exists) state.insightsSelectedId = history[0].id;
+    sel.value = String(state.insightsSelectedId);
+  } else {
+    state.insightsSelectedId = null;
+  }
+}
+
+function renderSelectedInsight() {
+  const data = state.insightsData;
+  const history = data?.history || [];
+  const metaCard = document.getElementById("insight-meta-card");
+  const emptyEl = document.getElementById("insight-empty-state");
+  const bodyEl = document.getElementById("insight-report-body");
+
+  if (!history.length) {
+    metaCard.classList.add("hidden");
+    bodyEl.classList.add("hidden");
+    emptyEl.classList.toggle("hidden", state.insightsGenerating);
+    return;
+  }
+
+  const item = history.find((h) => h.id === state.insightsSelectedId) || history[0];
+  state.insightsSelectedId = item.id;
+  document.getElementById("insight-history-select").value = String(item.id);
+
+  metaCard.classList.remove("hidden");
+  emptyEl.classList.add("hidden");
+  bodyEl.classList.remove("hidden");
+
+  // Stale badge if viewing latest and new activities arrived after generation
+  const staleBadge = document.getElementById("insight-stale-badge");
+  const isLatest = item.id === history[0].id;
+  const newCount = data.new_activities_since_latest || 0;
+  if (isLatest && newCount > 0) {
+    staleBadge.textContent = `+${newCount} new ${newCount === 1 ? "activity" : "activities"} since this insight`;
+    staleBadge.classList.remove("hidden");
+  } else {
+    staleBadge.classList.add("hidden");
+  }
+
+  // Metadata chips
+  const ds = item.data_summary || {};
+  const d7 = ds.last_7d || {};
+  const d30 = ds.last_30d || {};
+  const d365 = ds.last_365d || {};
+  const chips = [
+    `<span class="insight-chip">Generated <strong>${escapeHtml(fmtDateTimeLocal(item.generated_at))}</strong></span>`,
+    `<span class="insight-chip">Model <strong>${escapeHtml(item.provider)} / ${escapeHtml(item.model)}</strong></span>`,
+    `<span class="insight-chip">Data <strong>7d: ${fmtNumber(d7.distance_km || 0, 1)} km (${d7.sessions || 0}) · 30d: ${fmtNumber(d30.distance_km || 0, 1)} km (${d30.sessions || 0}) · 365d: ${fmtNumber(d365.distance_km || 0, 1)} km (${d365.sessions || 0})</strong></span>`,
+  ];
+  if (item.latest_activity_date) {
+    chips.push(
+      `<span class="insight-chip">Latest workout <strong>${escapeHtml(item.latest_activity_date)}</strong></span>`
+    );
+  }
+  if (item.input_tokens !== null && item.input_tokens !== undefined) {
+    const outTok = item.output_tokens ?? 0;
+    chips.push(
+      `<span class="insight-chip">Tokens <strong>${fmtNumber(item.input_tokens)} in / ${fmtNumber(outTok)} out</strong></span>`
+    );
+  }
+  document.getElementById("insight-meta-chips").innerHTML = chips.join("");
+
+  // Structured Coach Report
+  const rep = item.report || {};
+  document.getElementById("ins-rep-headline").textContent = rep.headline || "Coach Analysis";
+  const statusEl = document.getElementById("ins-rep-status");
+  const tone = ["ok", "cyan", "warn", "err", "idle"].includes(rep.status_tone) ? rep.status_tone : "cyan";
+  statusEl.className = `badge badge-${tone}`;
+  statusEl.textContent = rep.status_label || "Analyzed";
+  document.getElementById("ins-rep-summary").textContent = rep.summary || "";
+
+  const goalUsedEl = document.getElementById("ins-rep-goal-used");
+  if (item.goal) {
+    goalUsedEl.innerHTML = `<strong>Goal context:</strong> ${escapeHtml(item.goal)}`;
+    goalUsedEl.classList.remove("hidden");
+  } else {
+    goalUsedEl.classList.add("hidden");
+  }
+
+  // Week review
+  const wk = rep.week_review || {};
+  document.getElementById("ins-rep-week-summary").textContent = wk.summary || "";
+  document.getElementById("ins-rep-week-highlights").innerHTML = (wk.highlights || [])
+    .map((h) => `<li>${escapeHtml(h)}</li>`)
+    .join("");
+
+  // Trends
+  const tr = rep.trends || {};
+  document.getElementById("ins-rep-trends-summary").textContent = tr.summary || "";
+  document.getElementById("ins-rep-trends-metrics").innerHTML = (tr.metrics || [])
+    .map(
+      (m) => `
+      <div class="insight-metric-box">
+        <span class="insight-metric-label">${escapeHtml(m.label || "")}</span>
+        <strong class="insight-metric-val">${escapeHtml(m.value || "—")}</strong>
+        <span class="insight-metric-note">${escapeHtml(m.note || "")}</span>
+      </div>`
+    )
+    .join("");
+
+  // Strengths & Watch-outs
+  document.getElementById("ins-rep-strengths").innerHTML = (rep.strengths || [])
+    .map((s) => `<li>${escapeHtml(s)}</li>`)
+    .join("");
+  document.getElementById("ins-rep-watchouts").innerHTML = (rep.watch_outs || [])
+    .map((w) => `<li>${escapeHtml(w)}</li>`)
+    .join("");
+
+  // Actionable Next Steps
+  const prioClass = { high: "badge-err", medium: "badge-warn", low: "badge-idle" };
+  document.getElementById("ins-rep-steps").innerHTML = (rep.next_steps || [])
+    .map(
+      (step, idx) => `
+      <div class="insight-step-item">
+        <span class="insight-step-num">${idx + 1}</span>
+        <div class="insight-step-content">
+          <div class="insight-step-title-row">
+            <span class="insight-step-title">${escapeHtml(step.title || "")}</span>
+            <span class="badge ${prioClass[step.priority] || "badge-idle"}">${escapeHtml(step.priority || "medium")}</span>
+          </div>
+          ${step.detail ? `<div class="insight-step-detail">${escapeHtml(step.detail)}</div>` : ""}
+        </div>
+      </div>`
+    )
+    .join("");
+}
+
+function setInsightError(msg) {
+  const el = document.getElementById("insight-error");
+  if (!msg) {
+    el.textContent = "";
+    el.classList.add("hidden");
+  } else {
+    el.textContent = msg;
+    el.classList.remove("hidden");
+  }
+}
+
+async function loadInsights() {
+  const seq = ++state.reqSeq.insights;
+  setInsightError("");
+  const params = new URLSearchParams();
+  if (state.insightsSport && state.insightsSport !== "All") {
+    params.set("sport", state.insightsSport);
+  }
+  const data = await apiGet(`/api/insights?${params.toString()}`);
+  if (seq !== state.reqSeq.insights) return;
+  state.insightsData = data;
+  populateInsightsSportDropdown(data.context.available_sports);
+  renderInsightHorizons(data.context);
+  renderInsightProviders(data.providers);
+
+  const goalInput = document.getElementById("insight-goal-input");
+  if (document.activeElement !== goalInput) {
+    goalInput.value = data.context.goal || "";
+  }
+
+  renderInsightHistorySelect(data.history);
+  renderSelectedInsight();
+  updateGenerateButtonState();
+}
+
+async function saveInsightGoal() {
+  const goalInput = document.getElementById("insight-goal-input");
+  const savedEl = document.getElementById("insight-goal-saved");
+  const goal = goalInput.value.trim();
+  if (state.insightsData && goal === (state.insightsData.context.goal || "")) {
+    return;
+  }
+  await apiPost("/api/insights/goal", {
+    sport: state.insightsSport || "All",
+    goal,
+  });
+  if (state.insightsData) {
+    state.insightsData.context.goal = goal;
+  }
+  savedEl.classList.remove("hidden");
+  setTimeout(() => savedEl.classList.add("hidden"), 1800);
+}
+
+async function triggerGenerateInsight() {
+  if (state.insightsGenerating) return;
+  const provider = document.getElementById("insight-provider").value;
+  const model = document.getElementById("insight-model").value;
+  const language = document.getElementById("insight-language").value;
+  const goal = document.getElementById("insight-goal-input").value.trim();
+
+  setInsightError("");
+  state.insightsGenerating = true;
+  updateGenerateButtonState();
+  document.getElementById("insight-loading-sub").textContent =
+    `Using ${provider} / ${model} (${language === "it" ? "Italiano" : "English"})...`;
+  document.getElementById("insight-loading-state").classList.remove("hidden");
+  document.getElementById("insight-empty-state").classList.add("hidden");
+
+  try {
+    const res = await apiPost("/api/insights/generate", {
+      sport: state.insightsSport || "All",
+      provider,
+      model,
+      language,
+      goal,
+    });
+    if (state.insightsData) {
+      state.insightsData.context.goal = goal;
+      state.insightsData.history = res.history || [];
+      state.insightsData.new_activities_since_latest = res.new_activities_since_latest || 0;
+    }
+    state.insightsSelectedId = res.insight?.id || null;
+    renderInsightHistorySelect(state.insightsData?.history || []);
+    renderSelectedInsight();
+  } catch (err) {
+    setInsightError(err.message || "Failed to generate insight.");
+    renderSelectedInsight();
+  } finally {
+    state.insightsGenerating = false;
+    document.getElementById("insight-loading-state").classList.add("hidden");
+    updateGenerateButtonState();
+  }
+}
+
+async function deleteSelectedInsight() {
+  if (!state.insightsSelectedId) return;
+  const idToDelete = state.insightsSelectedId;
+  setInsightError("");
+  try {
+    await apiDelete(`/api/insights/${idToDelete}`);
+    state.insightsSelectedId = null;
+    await loadInsights();
+  } catch (err) {
+    setInsightError(err.message || "Failed to delete insight.");
+  }
+}
+
 // ---------- Init ----------
 
 function initApp() {
@@ -1913,11 +2679,54 @@ function initApp() {
     if (state.view === "overview") loadOverview().catch(console.error);
     if (state.view === "places") loadPlacesMap().catch(console.error);
     if (state.view === "activities") loadActivities().catch(console.error);
+    if (state.view === "records") loadRecords().catch(console.error);
   });
 
   document.getElementById("monthly-sport").addEventListener("change", (e) => {
     state.monthlySport = e.target.value;
     loadMonthly().catch(console.error);
+  });
+
+  document.getElementById("insights-sport").addEventListener("change", (e) => {
+    state.insightsSport = e.target.value;
+    state.insightsSelectedId = null;
+    loadInsights().catch(console.error);
+  });
+
+  document.getElementById("records-sport").addEventListener("change", (e) => {
+    state.recordsSport = e.target.value;
+    state.recordsExpandedDists = {};
+    loadRecords().catch(console.error);
+  });
+
+  document.getElementById("insight-provider").addEventListener("change", () => {
+    syncInsightModelSelect();
+    safeStorageSet("peakpulse-insight-provider", document.getElementById("insight-provider").value);
+  });
+
+  document.getElementById("insight-model").addEventListener("change", (e) => {
+    safeStorageSet(`peakpulse-insight-model-${document.getElementById("insight-provider").value}`, e.target.value);
+  });
+
+  document.getElementById("insight-language").addEventListener("change", (e) => {
+    safeStorageSet("peakpulse-insight-lang", e.target.value);
+  });
+
+  document.getElementById("insight-goal-input").addEventListener("blur", () => {
+    saveInsightGoal().catch(console.error);
+  });
+
+  document.getElementById("insight-history-select").addEventListener("change", (e) => {
+    state.insightsSelectedId = Number(e.target.value) || null;
+    renderSelectedInsight();
+  });
+
+  document.getElementById("btn-insight-generate").addEventListener("click", () => {
+    triggerGenerateInsight().catch(console.error);
+  });
+
+  document.getElementById("btn-insight-delete").addEventListener("click", () => {
+    deleteSelectedInsight().catch(console.error);
   });
 
   document.getElementById("filter-month").addEventListener("change", (e) => {
@@ -1955,6 +2764,7 @@ function initApp() {
     if (state.view === "overview") loadOverview().catch(console.error);
     if (state.view === "places") loadPlacesMap().catch(console.error);
     if (state.view === "activities") loadActivities().catch(console.error);
+    if (state.view === "records") loadRecords().catch(console.error);
   });
 
   // Places & Heatmap controls
@@ -2092,7 +2902,14 @@ function initApp() {
   const savedTheme = safeStorageGet("peakpulse-theme", "light");
   applyTheme(savedTheme);
 
+  const savedLang = safeStorageGet("peakpulse-insight-lang", "it");
+  const langEl = document.getElementById("insight-language");
+  if (langEl && (savedLang === "it" || savedLang === "en")) {
+    langEl.value = savedLang;
+  }
+
   document.getElementById("monthly-topbar-controls").style.display = "flex";
+  document.getElementById("insights-topbar-controls").style.display = "none";
   document.getElementById("filter-sport").style.display = "none";
   document.getElementById("filter-year").style.display = "none";
   loadMonthly().catch(console.error);

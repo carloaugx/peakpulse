@@ -6,7 +6,7 @@
   <title>PeakPulse</title>
   <link rel="icon" type="image/png" href="/assets/icon.png" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=5" />
+  <link rel="stylesheet" href="/static/styles.css?v=8" />
   <script src="https://cdn.jsdelivr.net/npm/echarts@5.6.0/dist/echarts.min.js"></script>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="https://unpkg.com/leaflet.heat@0.2.0/dist/leaflet-heat.js"></script>
@@ -60,6 +60,23 @@
           </svg>
           <span>Activities</span>
         </button>
+        <button class="nav-item" data-view="records">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6" />
+            <path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18" />
+            <path d="M4 22h16" />
+            <path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22" />
+            <path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22" />
+            <path d="M18 2H6v7a6 6 0 0 0 12 0V2Z" />
+          </svg>
+          <span>Records</span>
+        </button>
+        <button class="nav-item" data-view="insights">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8L12 2z" />
+          </svg>
+          <span>Insights</span>
+        </button>
         <button class="nav-item" data-view="sync">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
@@ -103,6 +120,14 @@
             <select id="monthly-sport" aria-label="Filter month by sport">
               <option value="All">All Sports</option>
             </select>
+          </div>
+          <div id="insights-topbar-controls" class="month-nav" style="display:none;">
+            <select id="insights-sport" aria-label="Filter insights by sport">
+              <option value="All">All Sports</option>
+            </select>
+          </div>
+          <div id="records-topbar-controls" class="month-nav" style="display:none;">
+            <select id="records-sport" aria-label="Select sport for records"></select>
           </div>
           <select id="filter-year" aria-label="Filter by year" style="display:none;">
             <option value="">All Years</option>
@@ -172,18 +197,18 @@
         <div class="chart-grid-2">
           <div class="card chart-card">
             <div class="card-header">
-              <h2>Sport Distribution</h2>
-              <span class="card-hint">Share of activities by sport</span>
+              <h2>Annual Relative Effort</h2>
+              <span class="card-hint" id="overview-effort-hint">Monthly training load</span>
             </div>
-            <div id="chart-sports" class="chart-box"></div>
+            <div id="chart-effort" class="chart-box"></div>
           </div>
 
           <div class="card chart-card">
             <div class="card-header">
-              <h2>Recent Speed &amp; Heart Rate Trend</h2>
-              <span class="card-hint">Last 60 filtered activities</span>
+              <h2>Sport Distribution</h2>
+              <span class="card-hint" id="overview-sports-hint">Share of activities (All Years)</span>
             </div>
-            <div id="chart-trend" class="chart-box"></div>
+            <div id="chart-sports" class="chart-box"></div>
           </div>
         </div>
       </section>
@@ -198,8 +223,8 @@
           </div>
           <div class="month-nav">
             <select id="monthly-compare-mode" aria-label="Comparison mode">
-              <option value="none" selected>Compare: Off</option>
-              <option value="prev">Compare: Previous Month</option>
+              <option value="none">Compare: Off</option>
+              <option value="prev" selected>Compare: Previous Month</option>
               <option value="yoy">Compare: Same Month Last Year</option>
               <option value="both">Compare: Prev Month &amp; Last Year</option>
             </select>
@@ -255,18 +280,20 @@
         <div class="chart-grid-2">
           <div class="card chart-card">
             <div class="card-header">
-              <h2>Weekly Breakdown</h2>
-              <span class="card-hint">Distance &amp; sessions by week of month</span>
-            </div>
-            <div id="chart-m-weekly" class="chart-box"></div>
-          </div>
-
-          <div class="card chart-card">
-            <div class="card-header">
               <h2>Session Speed &amp; Heart Rate</h2>
               <span class="card-hint">Chronological sessions this month</span>
             </div>
             <div id="chart-m-trend" class="chart-box"></div>
+          </div>
+
+          <div class="card chart-card">
+            <div class="card-header">
+              <h2>Heart Rate Zones (Z1–Z5)</h2>
+              <span id="m-zones-badge" class="badge badge-idle">No HR data</span>
+            </div>
+            <div id="m-zones-body" class="hr-zones-wrap">
+              <div class="hr-zones-empty muted">No heart rate data available for this month.</div>
+            </div>
           </div>
         </div>
 
@@ -616,9 +643,215 @@
           </div>
         </div>
       </section>
+
+      <!-- VIEW 6: PERSONAL BESTS & RECORDS -->
+      <section id="view-records" class="view">
+        <div id="records-session-grid" class="records-grid"></div>
+
+        <!-- Standard Distance Best Efforts -->
+        <div id="records-efforts-card" class="card table-card">
+          <div class="card-header">
+            <h2>Best Efforts &amp; Personal Bests</h2>
+            <span id="records-efforts-hint" class="card-hint">Click any distance to expand Top 3 podium</span>
+          </div>
+          <div id="records-efforts-empty" class="records-empty muted hidden">
+            No Strava Best Efforts found for this filter. Best Efforts are extracted from synced running activity details.
+          </div>
+          <div id="records-efforts-table-wrap" class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr id="records-efforts-thead"></tr>
+              </thead>
+              <tbody id="records-efforts-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 7: AI COACH INSIGHTS -->
+      <section id="view-insights" class="view">
+        <!-- Local Live Snapshot (0 tokens) -->
+        <div class="insight-horizon-grid">
+          <div class="card insight-horizon-card">
+            <div class="insight-horizon-head">
+              <span class="kpi-label">Last 7 Days</span>
+              <span class="badge badge-sport" id="ins-7d-sessions">0 sessions</span>
+            </div>
+            <strong class="kpi-value accent-orange" id="ins-7d-dist">0.0 km</strong>
+            <div class="insight-horizon-sub" id="ins-7d-meta">0.0 h · 0 m elev</div>
+            <div class="insight-horizon-extra" id="ins-7d-perf">Pace/Speed: — · Avg HR: —</div>
+          </div>
+
+          <div class="card insight-horizon-card">
+            <div class="insight-horizon-head">
+              <span class="kpi-label">Last 30 Days</span>
+              <span class="badge badge-cyan" id="ins-30d-sessions">0 sessions</span>
+            </div>
+            <strong class="kpi-value" id="ins-30d-dist">0.0 km</strong>
+            <div class="insight-horizon-sub" id="ins-30d-meta">0.0 h · 0 m elev</div>
+            <div class="insight-horizon-extra" id="ins-30d-perf">vs prev 30d: — · Avg HR: —</div>
+          </div>
+
+          <div class="card insight-horizon-card">
+            <div class="insight-horizon-head">
+              <span class="kpi-label">Last 365 Days</span>
+              <span class="badge badge-idle" id="ins-365d-sessions">0 sessions</span>
+            </div>
+            <strong class="kpi-value" id="ins-365d-dist">0.0 km</strong>
+            <div class="insight-horizon-sub" id="ins-365d-meta">0.0 h · 0 m elev</div>
+            <div class="insight-horizon-extra" id="ins-365d-perf">Longest: — · Avg HR: —</div>
+          </div>
+        </div>
+
+        <!-- Coach Controls & Goal -->
+        <div class="card insight-controls-card">
+          <div class="insight-controls-top">
+            <div class="insight-control-fields">
+              <label class="insight-field">
+                <span>AI Provider</span>
+                <select id="insight-provider" aria-label="AI Provider"></select>
+              </label>
+              <label class="insight-field">
+                <span>Model</span>
+                <select id="insight-model" aria-label="AI Model"></select>
+              </label>
+              <label class="insight-field">
+                <span>Coach Language</span>
+                <select id="insight-language" aria-label="Coach Language">
+                  <option value="it">Italiano</option>
+                  <option value="en">English</option>
+                </select>
+              </label>
+            </div>
+            <div class="insight-control-actions">
+              <button type="button" id="btn-insight-generate" class="btn btn-primary">
+                Generate Coach Insight
+              </button>
+            </div>
+          </div>
+
+          <div class="insight-goal-row">
+            <label class="insight-goal-label" for="insight-goal-input">
+              Athlete Goal / Focus <span class="muted">(optional, saved per sport)</span>
+            </label>
+            <div class="insight-goal-input-wrap">
+              <input
+                type="text"
+                id="insight-goal-input"
+                class="search-input insight-goal-input"
+                maxlength="600"
+                placeholder="e.g. Building aerobic base for a half marathon in May, keeping weekly load sustainable..."
+              />
+              <span id="insight-goal-saved" class="insight-goal-saved hidden">Saved</span>
+            </div>
+          </div>
+
+          <div id="insight-provider-notice" class="insight-notice hidden"></div>
+          <div id="insight-error" class="insight-error hidden"></div>
+        </div>
+
+        <!-- Saved Report Header & History -->
+        <div id="insight-meta-card" class="card insight-meta-card hidden">
+          <div class="insight-meta-top">
+            <div class="insight-history-controls">
+              <label for="insight-history-select" class="card-hint">Saved Reports</label>
+              <select id="insight-history-select" aria-label="Saved insights history"></select>
+              <button type="button" id="btn-insight-delete" class="btn btn-secondary btn-sm" title="Delete selected report">
+                Delete
+              </button>
+            </div>
+            <span id="insight-stale-badge" class="badge badge-warn hidden"></span>
+          </div>
+          <div class="insight-meta-chips" id="insight-meta-chips"></div>
+        </div>
+
+        <!-- Empty State -->
+        <div id="insight-empty-state" class="card insight-empty-state">
+          <h3>No coach insight saved yet for this sport</h3>
+          <p class="muted">
+            Your 7-day, 30-day, and 365-day metrics above are computed locally at zero cost.
+            Click <strong>Generate Coach Insight</strong> whenever you want an AI coaching review —
+            the result will be saved locally so you don't burn extra tokens.
+          </p>
+        </div>
+
+        <!-- Loading State -->
+        <div id="insight-loading-state" class="card insight-loading-state hidden">
+          <div class="insight-spinner"></div>
+          <div>
+            <strong>Coach is analyzing your 7d / 30d / 365d training data...</strong>
+            <div class="muted" id="insight-loading-sub">This usually takes a few seconds.</div>
+          </div>
+        </div>
+
+        <!-- Structured Coach Report -->
+        <div id="insight-report-body" class="insight-report-body hidden">
+          <!-- Verdict Hero -->
+          <div class="card insight-verdict-card">
+            <div class="insight-verdict-head">
+              <div>
+                <span class="kpi-label">Coach Verdict</span>
+                <h2 id="ins-rep-headline">—</h2>
+              </div>
+              <span id="ins-rep-status" class="badge badge-cyan">—</span>
+            </div>
+            <p id="ins-rep-summary" class="insight-prose"></p>
+            <div id="ins-rep-goal-used" class="insight-goal-used hidden"></div>
+          </div>
+
+          <!-- Week Review & Trends -->
+          <div class="chart-grid-2">
+            <div class="card">
+              <div class="card-header">
+                <h2>Last 7 Days Review</h2>
+                <span class="card-hint">Recent sessions &amp; recovery</span>
+              </div>
+              <p id="ins-rep-week-summary" class="insight-prose"></p>
+              <ul id="ins-rep-week-highlights" class="insight-list"></ul>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2>Trends &amp; Performance</h2>
+                <span class="card-hint">30-day &amp; 365-day trajectory</span>
+              </div>
+              <p id="ins-rep-trends-summary" class="insight-prose"></p>
+              <div id="ins-rep-trends-metrics" class="insight-metrics-grid"></div>
+            </div>
+          </div>
+
+          <!-- Strengths & Watch-outs -->
+          <div class="chart-grid-2">
+            <div class="card">
+              <div class="card-header">
+                <h2>Strengths</h2>
+                <span class="badge badge-ok">Working Well</span>
+              </div>
+              <ul id="ins-rep-strengths" class="insight-list insight-list-ok"></ul>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2>Watch-outs &amp; Risks</h2>
+                <span class="badge badge-warn">Attention</span>
+              </div>
+              <ul id="ins-rep-watchouts" class="insight-list insight-list-warn"></ul>
+            </div>
+          </div>
+
+          <!-- Actionable Next Steps -->
+          <div class="card">
+            <div class="card-header">
+              <h2>Actionable Next Steps</h2>
+              <span class="card-hint">Concrete focus for the coming week</span>
+            </div>
+            <div id="ins-rep-steps" class="insight-steps-list"></div>
+          </div>
+        </div>
+      </section>
     </main>
   </div>
 
-  <script src="/static/app.js?v=7"></script>
+  <script src="/static/app.js?v=14"></script>
 </body>
 </html>

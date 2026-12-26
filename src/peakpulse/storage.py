@@ -17,6 +17,44 @@ _DB_INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[Path] = set()
 _PARQUET_SIZE_CACHE: dict[Path, tuple[float, int]] = {}
 _POLYLINE_CACHE: dict[int, list[list[float]]] = {}
+_HR_ZONES_CACHE: dict[tuple[int, int], tuple[int, int, int, int, int]] = {}
+_BEST_EFFORTS_CACHE: dict[tuple[int, str], list[dict[str, Any]]] = {}
+
+_CANONICAL_EFFORT_ORDER: list[tuple[str, float]] = [
+    ("400m", 400.0),
+    ("1/2 mile", 804.672),
+    ("1K", 1000.0),
+    ("1 mile", 1609.344),
+    ("2 mile", 3218.688),
+    ("5K", 5000.0),
+    ("10K", 10000.0),
+    ("15K", 15000.0),
+    ("10 mile", 16093.44),
+    ("20K", 20000.0),
+    ("Half-Marathon", 21097.5),
+    ("30K", 30000.0),
+    ("Marathon", 42195.0),
+    ("50K", 50000.0),
+]
+_CANONICAL_EFFORT_MAP: dict[str, tuple[str, float]] = {
+    name.lower().replace("-", " ").strip(): (name, dist)
+    for name, dist in _CANONICAL_EFFORT_ORDER
+}
+_CANONICAL_EFFORT_MAP.update(
+    {
+        "1k": ("1K", 1000.0),
+        "1 km": ("1K", 1000.0),
+        "5k": ("5K", 5000.0),
+        "5 km": ("5K", 5000.0),
+        "10k": ("10K", 10000.0),
+        "10 km": ("10K", 10000.0),
+        "15k": ("15K", 15000.0),
+        "20k": ("20K", 20000.0),
+        "half marathon": ("Half-Marathon", 21097.5),
+        "30k": ("30K", 30000.0),
+        "50k": ("50K", 50000.0),
+    }
+)
 
 SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
@@ -134,6 +172,31 @@ CREATE TABLE IF NOT EXISTS sync_state (
 CREATE TABLE IF NOT EXISTS place_cache (
     cell_key TEXT PRIMARY KEY,
     label TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS coach_insights (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sport TEXT NOT NULL,
+    language TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    goal TEXT,
+    generated_at TEXT NOT NULL,
+    latest_activity_epoch INTEGER,
+    latest_activity_date TEXT,
+    data_summary_json TEXT NOT NULL,
+    report_json TEXT NOT NULL,
+    input_tokens INTEGER,
+    output_tokens INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_coach_insights_sport_generated
+    ON coach_insights(sport, generated_at DESC);
+
+CREATE TABLE IF NOT EXISTS coach_goals (
+    sport TEXT PRIMARY KEY,
+    goal TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 """
@@ -995,6 +1058,82 @@ class Storage:
             for r in reversed(trend_rows)
         ]
 
+        # Annual Relative Effort (monthly buckets for heatmap_year: Strava suffer_score + local TRIMP fallback)
+        max_hr_ref = self._get_reference_max_hr()
+        rest_hr_ref = 55.0
+        hr_span = max(60.0, float(max_hr_ref) - rest_hr_ref)
+        eff_rows = self.conn.execute(
+            f"""
+            SELECT
+                CAST(substr(start_date_local, 6, 2) AS INTEGER) AS mo,
+                suffer_score,
+                average_heartrate,
+                moving_time
+            FROM activities
+            WHERE {' AND '.join(hm_clauses)}
+            """,
+            hm_params,
+        ).fetchall()
+
+        month_effort = [0.0] * 12
+        month_sessions = [0] * 12
+        strava_effort_count = 0
+        trimp_effort_count = 0
+        for r in eff_rows:
+            mo_idx = int(r["mo"] or 0) - 1
+            if not (0 <= mo_idx < 12):
+                continue
+            ss = r["suffer_score"]
+            avg_hr = r["average_heartrate"]
+            mv_sec = int(r["moving_time"] or 0)
+            if ss is not None and float(ss) > 0:
+                val = float(ss)
+                strava_effort_count += 1
+            elif avg_hr is not None and float(avg_hr) > 40 and mv_sec > 0:
+                hr_r = max(0.1, min(1.05, (float(avg_hr) - rest_hr_ref) / hr_span))
+                val = (mv_sec / 60.0) * hr_r * 0.64 * math.exp(1.92 * hr_r) * 0.55
+                trimp_effort_count += 1
+            elif mv_sec > 0:
+                val = (mv_sec / 3600.0) * 28.0
+                trimp_effort_count += 1
+            else:
+                val = 0.0
+            month_effort[mo_idx] += val
+            month_sessions[mo_idx] += 1
+
+        month_abbr = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        effort_months: list[dict[str, Any]] = []
+        for idx in range(12):
+            eff_val = round(month_effort[idx])
+            win_start = max(0, idx - 2)
+            win_vals = [month_effort[j] for j in range(win_start, idx + 1) if month_sessions[j] > 0]
+            rolling = round(sum(win_vals) / len(win_vals)) if win_vals else 0
+            avg_sess = round(month_effort[idx] / month_sessions[idx], 1) if month_sessions[idx] > 0 else 0.0
+            effort_months.append(
+                {
+                    "month": f"{heatmap_year}-{idx + 1:02d}",
+                    "label": month_abbr[idx],
+                    "effort": eff_val,
+                    "sessions": month_sessions[idx],
+                    "avg_per_session": avg_sess,
+                    "rolling_3m": rolling if month_sessions[idx] > 0 or eff_val > 0 else None,
+                }
+            )
+
+        if strava_effort_count > 0 and trimp_effort_count == 0:
+            effort_source = "Strava Relative Effort"
+        elif strava_effort_count > 0:
+            effort_source = "Strava Relative Effort + Local TRIMP"
+        else:
+            effort_source = "Local TRIMP estimate"
+
+        relative_effort = {
+            "year": heatmap_year,
+            "total_effort": round(sum(month_effort)),
+            "source": effort_source,
+            "months": effort_months,
+        }
+
         return {
             "filters": {
                 "sport": sport or "All",
@@ -1015,6 +1154,7 @@ class Storage:
             "yearly": yearly,
             "sport_breakdown": sport_breakdown,
             "heatmap": heatmap,
+            "relative_effort": relative_effort,
             "trend": trend,
         }
 
@@ -1190,6 +1330,7 @@ class Storage:
                 id, name, COALESCE(sport_type, type, 'Unknown') AS sport,
                 start_date_local, distance, moving_time, total_elevation_gain,
                 average_speed, average_heartrate, start_lat, start_lng,
+                streams_path,
                 detail_synced_at IS NOT NULL AS has_details,
                 streams_point_count > 0 AS has_streams
             FROM activities
@@ -1198,6 +1339,9 @@ class Storage:
             """,
             [selected_month, *sport_params],
         ).fetchall()
+
+        hr_zones = self._compute_monthly_hr_zones(session_rows)
+
         sessions = []
         for r in session_rows:
             place_label = self._match_place_label(
@@ -1235,8 +1379,147 @@ class Storage:
             "yoy_kpis": yoy_kpis,
             "daily": daily_series,
             "weekly": weekly_buckets,
+            "hr_zones": hr_zones,
             "sport_breakdown": sport_breakdown,
             "sessions": sessions,
+        }
+
+    def _get_reference_max_hr(self) -> int:
+        """Estimate athlete's reference max HR robustly from archive (ignoring isolated sensor spikes)."""
+        saved = self.get_sync_state("athlete_max_hr")
+        if saved and saved.isdigit():
+            val = int(saved)
+            if 130 <= val <= 220:
+                return val
+
+        rows = self.conn.execute(
+            """
+            SELECT max_heartrate
+            FROM activities
+            WHERE max_heartrate IS NOT NULL AND max_heartrate BETWEEN 140 AND 215
+            ORDER BY max_heartrate DESC
+            LIMIT 5
+            """
+        ).fetchall()
+        if not rows:
+            return 190
+        # Use 2nd-highest value when >= 3 activities exist to avoid a single optical HR spike
+        idx = 1 if len(rows) >= 3 else 0
+        return int(round(float(rows[idx]["max_heartrate"])))
+
+    def _compute_monthly_hr_zones(self, session_rows: list[sqlite3.Row]) -> dict[str, Any]:
+        """Compute time spent in HR zones Z1-Z5 from Parquet streams (with avg HR fallback)."""
+        max_hr = self._get_reference_max_hr()
+        b1 = round(max_hr * 0.60)
+        b2 = round(max_hr * 0.70)
+        b3 = round(max_hr * 0.80)
+        b4 = round(max_hr * 0.90)
+
+        def _zone_idx(hr_val: float) -> int:
+            if hr_val < b1:
+                return 0
+            if hr_val < b2:
+                return 1
+            if hr_val < b3:
+                return 2
+            if hr_val < b4:
+                return 3
+            return 4
+
+        totals = [0, 0, 0, 0, 0]
+        stream_sessions = 0
+        fallback_sessions = 0
+        streams_root = self.streams_dir.resolve()
+
+        for r in session_rows:
+            aid = int(r["id"])
+            sp = r["streams_path"]
+            used_stream = False
+
+            if sp:
+                cache_key = (aid, max_hr)
+                cached = _HR_ZONES_CACHE.get(cache_key)
+                if cached is not None:
+                    if sum(cached) > 0:
+                        for i in range(5):
+                            totals[i] += cached[i]
+                        stream_sessions += 1
+                        used_stream = True
+                else:
+                    pq_path = (self.db_path.parent / sp).resolve()
+                    if pq_path.is_relative_to(streams_root) and pq_path.exists():
+                        try:
+                            table = pq.read_table(pq_path, columns=["time", "heartrate", "moving"])
+                            times = table.column("time").to_pylist()
+                            hrs = table.column("heartrate").to_pylist()
+                            movs = table.column("moving").to_pylist()
+                            z_sec = [0, 0, 0, 0, 0]
+                            prev_t: int | None = None
+                            for t, hr, mv in zip(times, hrs, movs):
+                                dt = 1
+                                if t is not None and prev_t is not None:
+                                    diff = int(t) - prev_t
+                                    dt = diff if 1 <= diff <= 30 else 1
+                                if t is not None:
+                                    prev_t = int(t)
+                                if mv is False or hr is None or hr <= 30:
+                                    continue
+                                z_sec[_zone_idx(float(hr))] += dt
+                            _HR_ZONES_CACHE[cache_key] = tuple(z_sec)  # type: ignore[assignment]
+                            if sum(z_sec) > 0:
+                                for i in range(5):
+                                    totals[i] += z_sec[i]
+                                stream_sessions += 1
+                                used_stream = True
+                        except Exception:
+                            pass
+
+            if not used_stream:
+                avg_hr = r["average_heartrate"]
+                mv_time = int(r["moving_time"] or 0)
+                if avg_hr and float(avg_hr) > 30 and mv_time > 0:
+                    totals[_zone_idx(float(avg_hr))] += mv_time
+                    fallback_sessions += 1
+
+        total_sec = sum(totals)
+        zone_defs = [
+            ("Z1", "Recovery", f"< {b1} bpm", "#94a3b8"),
+            ("Z2", "Aerobic", f"{b1}–{b2 - 1} bpm", "#06a7c7"),
+            ("Z3", "Tempo", f"{b2}–{b3 - 1} bpm", "#16a34a"),
+            ("Z4", "Threshold", f"{b3}–{b4 - 1} bpm", "#f59e0b"),
+            ("Z5", "Anaerobic", f"≥ {b4} bpm", "#dc2626"),
+        ]
+        zones = []
+        for idx, (code, name, bpm_range, color) in enumerate(zone_defs):
+            sec = totals[idx]
+            pct = round((sec / total_sec) * 100.0, 1) if total_sec > 0 else 0.0
+            zones.append(
+                {
+                    "zone": code,
+                    "name": name,
+                    "bpm_range": bpm_range,
+                    "color": color,
+                    "seconds": sec,
+                    "pct": pct,
+                }
+            )
+
+        easy_pct = round(((totals[0] + totals[1]) / total_sec) * 100.0) if total_sec > 0 else 0
+        tempo_pct = round((totals[2] / total_sec) * 100.0) if total_sec > 0 else 0
+        hard_pct = max(0, 100 - easy_pct - tempo_pct) if total_sec > 0 else 0
+
+        return {
+            "max_hr_ref": max_hr,
+            "total_seconds": total_sec,
+            "sessions_with_hr": stream_sessions + fallback_sessions,
+            "stream_sessions": stream_sessions,
+            "fallback_sessions": fallback_sessions,
+            "polarization": {
+                "easy_pct": easy_pct,
+                "tempo_pct": tempo_pct,
+                "hard_pct": hard_pct,
+            },
+            "zones": zones,
         }
 
     def get_map_analytics(
@@ -1701,4 +1984,904 @@ class Storage:
             "temp": _col("temp"),
             "grade_smooth": [round(v, 1) if v is not None else None for v in _col("grade_smooth")],
             "coords": coords,
+        }
+
+    # ---------- Coach Insights & Aggregations ----------
+
+    @staticmethod
+    def _normalize_insight_sport(sport: str | None) -> str:
+        if not sport or sport.strip() == "" or sport.strip().lower() == "all":
+            return "All"
+        return sport.strip()
+
+    def get_coach_goal(self, sport: str | None) -> str:
+        norm = self._normalize_insight_sport(sport)
+        row = self.conn.execute(
+            "SELECT goal FROM coach_goals WHERE sport = ?", (norm,)
+        ).fetchone()
+        return str(row["goal"]) if row and row["goal"] else ""
+
+    def set_coach_goal(self, sport: str | None, goal: str) -> str:
+        norm = self._normalize_insight_sport(sport)
+        cleaned = goal.strip()
+        if not cleaned:
+            self.conn.execute("DELETE FROM coach_goals WHERE sport = ?", (norm,))
+            self.conn.commit()
+            return ""
+        self.conn.execute(
+            """
+            INSERT INTO coach_goals (sport, goal, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(sport) DO UPDATE SET
+                goal = excluded.goal,
+                updated_at = excluded.updated_at
+            """,
+            (norm, cleaned, _utc_now_iso()),
+        )
+        self.conn.commit()
+        return cleaned
+
+    def count_new_activities_since(
+        self, sport: str | None, since_epoch: int | None
+    ) -> int:
+        norm = self._normalize_insight_sport(sport)
+        where = ["start_epoch IS NOT NULL"]
+        params: list[Any] = []
+        if norm != "All":
+            where.append("COALESCE(sport_type, type, 'Unknown') = ?")
+            params.append(norm)
+        if since_epoch is not None:
+            where.append("start_epoch > ?")
+            params.append(int(since_epoch))
+        row = self.conn.execute(
+            f"SELECT COUNT(*) AS cnt FROM activities WHERE {' AND '.join(where)}",
+            params,
+        ).fetchone()
+        return int(row["cnt"] or 0) if row else 0
+
+    def get_insight_context(
+        self, sport: str | None = None, now_epoch: int | None = None
+    ) -> dict[str, Any]:
+        """Build compact 7d / 30d / 365d training analytics for the AI Coach and UI KPIs."""
+        norm_sport = self._normalize_insight_sport(sport)
+        ref_epoch = int(now_epoch if now_epoch is not None else time.time())
+        cutoff_7d = ref_epoch - 7 * 86400
+        cutoff_30d = ref_epoch - 30 * 86400
+        cutoff_60d = ref_epoch - 60 * 86400
+        cutoff_365d = ref_epoch - 365 * 86400
+
+        available_sports = [
+            r["sport"]
+            for r in self.conn.execute(
+                """
+                SELECT COALESCE(sport_type, type, 'Unknown') AS sport, COUNT(*) AS cnt
+                FROM activities
+                GROUP BY sport
+                ORDER BY cnt DESC, sport ASC
+                """
+            ).fetchall()
+            if r["sport"]
+        ]
+
+        where = ["start_epoch IS NOT NULL"]
+        params: list[Any] = []
+        if norm_sport != "All":
+            where.append("COALESCE(sport_type, type, 'Unknown') = ?")
+            params.append(norm_sport)
+        where_sql = " AND ".join(where)
+
+        latest_row = self.conn.execute(
+            f"""
+            SELECT
+                COUNT(*) AS total_count,
+                MAX(start_epoch) AS latest_epoch
+            FROM activities
+            WHERE {where_sql}
+            """,
+            params,
+        ).fetchone()
+        total_all_time = int(latest_row["total_count"] or 0) if latest_row else 0
+        latest_epoch = (
+            int(latest_row["latest_epoch"])
+            if latest_row and latest_row["latest_epoch"] is not None
+            else None
+        )
+        latest_date: str | None = None
+        latest_name: str | None = None
+        if latest_epoch is not None:
+            lr = self.conn.execute(
+                f"""
+                SELECT start_date_local, name
+                FROM activities
+                WHERE {where_sql} AND start_epoch = ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                [*params, latest_epoch],
+            ).fetchone()
+            if lr:
+                latest_date = str(lr["start_date_local"] or "")[:10] or None
+                latest_name = lr["name"]
+
+        def _window_kpis(start_ep: int, end_ep: int | None = None) -> dict[str, Any]:
+            w_clauses = [where_sql, "start_epoch >= ?"]
+            w_params: list[Any] = [*params, start_ep]
+            if end_ep is not None:
+                w_clauses.append("start_epoch < ?")
+                w_params.append(end_ep)
+            r = self.conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS sessions,
+                    COALESCE(SUM(distance), 0) / 1000.0 AS distance_km,
+                    COALESCE(SUM(moving_time), 0) AS moving_time_sec,
+                    COALESCE(SUM(total_elevation_gain), 0) AS elevation_m,
+                    AVG(CASE WHEN average_speed > 0.1 THEN average_speed END) AS avg_speed_mps,
+                    AVG(CASE WHEN average_heartrate > 0 THEN average_heartrate END) AS avg_hr,
+                    MAX(CASE WHEN max_heartrate > 0 THEN max_heartrate END) AS max_hr,
+                    AVG(CASE WHEN average_watts > 0 THEN average_watts END) AS avg_watts,
+                    COALESCE(SUM(CASE WHEN suffer_score > 0 THEN suffer_score ELSE 0 END), 0) AS suffer_score,
+                    SUM(CASE WHEN workout_type IN (1, 11) THEN 1 ELSE 0 END) AS races_count,
+                    MAX(distance) / 1000.0 AS longest_km
+                FROM activities
+                WHERE {' AND '.join(w_clauses)}
+                """,
+                w_params,
+            ).fetchone()
+            sessions = int(r["sessions"] or 0) if r else 0
+            return {
+                "sessions": sessions,
+                "distance_km": round(float(r["distance_km"] or 0.0), 1) if r else 0.0,
+                "moving_time_sec": int(r["moving_time_sec"] or 0) if r else 0,
+                "moving_hours": round(float(r["moving_time_sec"] or 0) / 3600.0, 1) if r else 0.0,
+                "elevation_m": round(float(r["elevation_m"] or 0.0)) if r else 0,
+                "avg_speed_mps": round(float(r["avg_speed_mps"]), 3) if r and r["avg_speed_mps"] else None,
+                "avg_hr": round(float(r["avg_hr"]), 1) if r and r["avg_hr"] else None,
+                "max_hr": round(float(r["max_hr"])) if r and r["max_hr"] else None,
+                "avg_watts": round(float(r["avg_watts"]), 1) if r and r["avg_watts"] else None,
+                "suffer_score": round(float(r["suffer_score"] or 0.0), 1) if r else 0.0,
+                "races_count": int(r["races_count"] or 0) if r else 0,
+                "longest_km": round(float(r["longest_km"] or 0.0), 1) if r and r["longest_km"] else 0.0,
+            }
+
+        kpis_7d = _window_kpis(cutoff_7d)
+        kpis_30d = _window_kpis(cutoff_30d)
+        kpis_prev_30d = _window_kpis(cutoff_60d, cutoff_30d)
+        kpis_365d = _window_kpis(cutoff_365d)
+
+        # Last 7 days detailed sessions (including Strava descriptions)
+        recent_rows = self.conn.execute(
+            f"""
+            SELECT
+                id, name, COALESCE(sport_type, type, 'Unknown') AS sport,
+                start_date_local, distance, moving_time, total_elevation_gain,
+                average_speed, average_heartrate, max_heartrate,
+                average_cadence, average_watts, weighted_average_watts,
+                suffer_score, workout_type, description
+            FROM activities
+            WHERE {where_sql} AND start_epoch >= ?
+            ORDER BY start_epoch DESC
+            LIMIT 25
+            """,
+            [*params, cutoff_7d],
+        ).fetchall()
+
+        sessions_7d: list[dict[str, Any]] = []
+        session_ids_7d = [int(r["id"]) for r in recent_rows]
+
+        laps_by_act: dict[int, list[dict[str, Any]]] = {}
+        splits_by_act: dict[int, list[dict[str, Any]]] = {}
+        if session_ids_7d:
+            placeholders = ",".join("?" for _ in session_ids_7d)
+            for lr in self.conn.execute(
+                f"""
+                SELECT activity_id, lap_index, distance, moving_time,
+                       average_speed, average_heartrate, average_watts
+                FROM laps
+                WHERE activity_id IN ({placeholders})
+                ORDER BY activity_id ASC, lap_index ASC
+                """,
+                session_ids_7d,
+            ).fetchall():
+                aid = int(lr["activity_id"])
+                laps_by_act.setdefault(aid, []).append(
+                    {
+                        "lap": int(lr["lap_index"]),
+                        "distance_km": round(float(lr["distance"] or 0.0) / 1000.0, 2),
+                        "moving_time_sec": int(lr["moving_time"] or 0),
+                        "avg_speed_mps": round(float(lr["average_speed"]), 3) if lr["average_speed"] else None,
+                        "avg_hr": round(float(lr["average_heartrate"]), 1) if lr["average_heartrate"] else None,
+                        "avg_watts": round(float(lr["average_watts"]), 1) if lr["average_watts"] else None,
+                    }
+                )
+
+            for sr in self.conn.execute(
+                f"""
+                SELECT activity_id, split, distance, moving_time,
+                       average_speed, average_heartrate
+                FROM splits_metric
+                WHERE activity_id IN ({placeholders})
+                ORDER BY activity_id ASC, split ASC
+                """,
+                session_ids_7d,
+            ).fetchall():
+                aid = int(sr["activity_id"])
+                splits_by_act.setdefault(aid, []).append(
+                    {
+                        "split": int(sr["split"]),
+                        "distance": float(sr["distance"] or 0.0),
+                        "avg_speed_mps": float(sr["average_speed"]) if sr["average_speed"] else None,
+                        "avg_hr": float(sr["average_heartrate"]) if sr["average_heartrate"] else None,
+                    }
+                )
+
+        def _summarize_splits(splits: list[dict[str, Any]]) -> dict[str, Any] | None:
+            # Keep full-ish km splits (>= 700m) for reliable first-half vs second-half comparison
+            full_splits = [s for s in splits if s["distance"] >= 700.0 and (s["avg_speed_mps"] or 0) > 0.1]
+            if len(full_splits) < 4:
+                return None
+            mid = len(full_splits) // 2
+            first_half = full_splits[:mid]
+            second_half = full_splits[mid:]
+
+            def _avg(vals: list[float]) -> float | None:
+                return round(sum(vals) / len(vals), 3) if vals else None
+
+            spd1 = _avg([s["avg_speed_mps"] for s in first_half if s["avg_speed_mps"]])
+            spd2 = _avg([s["avg_speed_mps"] for s in second_half if s["avg_speed_mps"]])
+            hr1_vals = [s["avg_hr"] for s in first_half if s["avg_hr"] and s["avg_hr"] > 0]
+            hr2_vals = [s["avg_hr"] for s in second_half if s["avg_hr"] and s["avg_hr"] > 0]
+            hr1 = round(sum(hr1_vals) / len(hr1_vals), 1) if hr1_vals else None
+            hr2 = round(sum(hr2_vals) / len(hr2_vals), 1) if hr2_vals else None
+
+            speed_delta_pct = (
+                round(((spd2 - spd1) / spd1) * 100.0, 1) if (spd1 and spd2 and spd1 > 0) else None
+            )
+            hr_drift_bpm = round(hr2 - hr1, 1) if (hr1 is not None and hr2 is not None) else None
+            all_speeds = [s["avg_speed_mps"] for s in full_splits if s["avg_speed_mps"]]
+            return {
+                "splits_count": len(full_splits),
+                "first_half_speed_mps": spd1,
+                "second_half_speed_mps": spd2,
+                "speed_delta_pct": speed_delta_pct,
+                "first_half_hr": hr1,
+                "second_half_hr": hr2,
+                "hr_drift_bpm": hr_drift_bpm,
+                "fastest_km_speed_mps": round(max(all_speeds), 3) if all_speeds else None,
+                "slowest_km_speed_mps": round(min(all_speeds), 3) if all_speeds else None,
+            }
+
+        for r in recent_rows:
+            aid = int(r["id"])
+            desc = (r["description"] or "").strip()
+            if len(desc) > 240:
+                desc = desc[:237] + "..."
+            act_laps = laps_by_act.get(aid) or []
+            # Only attach laps when there are multiple laps (structured workout / intervals / auto-laps)
+            laps_summary = act_laps[:20] if len(act_laps) > 1 else None
+            splits_summary = _summarize_splits(splits_by_act.get(aid) or [])
+            sessions_7d.append(
+                {
+                    "id": aid,
+                    "date": str(r["start_date_local"] or "")[:10],
+                    "name": r["name"] or "Untitled",
+                    "sport": r["sport"],
+                    "distance_km": round(float(r["distance"] or 0.0) / 1000.0, 2),
+                    "moving_time_sec": int(r["moving_time"] or 0),
+                    "elevation_m": round(float(r["total_elevation_gain"] or 0.0)),
+                    "avg_speed_mps": round(float(r["average_speed"]), 3) if r["average_speed"] else None,
+                    "avg_hr": round(float(r["average_heartrate"]), 1) if r["average_heartrate"] else None,
+                    "max_hr": round(float(r["max_heartrate"])) if r["max_heartrate"] else None,
+                    "avg_cadence": round(float(r["average_cadence"]), 1) if r["average_cadence"] else None,
+                    "avg_watts": round(float(r["average_watts"]), 1) if r["average_watts"] else None,
+                    "weighted_watts": round(float(r["weighted_average_watts"]), 1) if r["weighted_average_watts"] else None,
+                    "suffer_score": round(float(r["suffer_score"]), 1) if r["suffer_score"] else None,
+                    "is_race": r["workout_type"] in (1, 11),
+                    "description": desc or None,
+                    "laps": laps_summary,
+                    "splits_summary": splits_summary,
+                }
+            )
+
+        # Last 30 days weekly breakdown (grouped by ISO week)
+        weekly_rows = self.conn.execute(
+            f"""
+            SELECT
+                strftime('%Y-W%W', start_date_local) AS week_key,
+                MIN(substr(start_date_local, 1, 10)) AS week_start,
+                COUNT(*) AS sessions,
+                COALESCE(SUM(distance), 0) / 1000.0 AS distance_km,
+                COALESCE(SUM(moving_time), 0) AS moving_time_sec,
+                COALESCE(SUM(total_elevation_gain), 0) AS elevation_m,
+                AVG(CASE WHEN average_speed > 0.1 THEN average_speed END) AS avg_speed_mps,
+                AVG(CASE WHEN average_heartrate > 0 THEN average_heartrate END) AS avg_hr
+            FROM activities
+            WHERE {where_sql} AND start_epoch >= ?
+            GROUP BY week_key
+            ORDER BY week_key ASC
+            """,
+            [*params, cutoff_30d],
+        ).fetchall()
+        weekly_30d = [
+            {
+                "week": r["week_key"],
+                "week_start": r["week_start"],
+                "sessions": int(r["sessions"] or 0),
+                "distance_km": round(float(r["distance_km"] or 0.0), 1),
+                "moving_hours": round(float(r["moving_time_sec"] or 0) / 3600.0, 1),
+                "elevation_m": round(float(r["elevation_m"] or 0.0)),
+                "avg_speed_mps": round(float(r["avg_speed_mps"]), 3) if r["avg_speed_mps"] else None,
+                "avg_hr": round(float(r["avg_hr"]), 1) if r["avg_hr"] else None,
+            }
+            for r in weekly_rows
+        ]
+
+        # Key sessions in last 30d (races or longest)
+        key_rows = self.conn.execute(
+            f"""
+            SELECT
+                start_date_local, name, COALESCE(sport_type, type, 'Unknown') AS sport,
+                distance, moving_time, total_elevation_gain, average_speed,
+                average_heartrate, workout_type
+            FROM activities
+            WHERE {where_sql} AND start_epoch >= ?
+            ORDER BY (CASE WHEN workout_type IN (1, 11) THEN 1 ELSE 0 END) DESC, distance DESC
+            LIMIT 5
+            """,
+            [*params, cutoff_30d],
+        ).fetchall()
+        key_sessions_30d = [
+            {
+                "date": str(r["start_date_local"] or "")[:10],
+                "name": r["name"] or "Untitled",
+                "sport": r["sport"],
+                "distance_km": round(float(r["distance"] or 0.0) / 1000.0, 2),
+                "moving_time_sec": int(r["moving_time"] or 0),
+                "elevation_m": round(float(r["total_elevation_gain"] or 0.0)),
+                "avg_speed_mps": round(float(r["average_speed"]), 3) if r["average_speed"] else None,
+                "avg_hr": round(float(r["average_heartrate"]), 1) if r["average_heartrate"] else None,
+                "is_race": r["workout_type"] in (1, 11),
+            }
+            for r in key_rows
+        ]
+
+        # Last 365 days monthly breakdown
+        monthly_rows = self.conn.execute(
+            f"""
+            SELECT
+                substr(start_date_local, 1, 7) AS month,
+                COUNT(*) AS sessions,
+                COALESCE(SUM(distance), 0) / 1000.0 AS distance_km,
+                COALESCE(SUM(moving_time), 0) AS moving_time_sec,
+                COALESCE(SUM(total_elevation_gain), 0) AS elevation_m,
+                AVG(CASE WHEN average_speed > 0.1 THEN average_speed END) AS avg_speed_mps,
+                AVG(CASE WHEN average_heartrate > 0 THEN average_heartrate END) AS avg_hr
+            FROM activities
+            WHERE {where_sql} AND start_epoch >= ?
+            GROUP BY month
+            ORDER BY month ASC
+            """,
+            [*params, cutoff_365d],
+        ).fetchall()
+        monthly_365d = [
+            {
+                "month": r["month"],
+                "sessions": int(r["sessions"] or 0),
+                "distance_km": round(float(r["distance_km"] or 0.0), 1),
+                "moving_hours": round(float(r["moving_time_sec"] or 0) / 3600.0, 1),
+                "elevation_m": round(float(r["elevation_m"] or 0.0)),
+                "avg_speed_mps": round(float(r["avg_speed_mps"]), 3) if r["avg_speed_mps"] else None,
+                "avg_hr": round(float(r["avg_hr"]), 1) if r["avg_hr"] else None,
+            }
+            for r in monthly_rows
+        ]
+
+        # Sport breakdown over 365d when viewing All Sports
+        sport_breakdown_365d: list[dict[str, Any]] = []
+        if norm_sport == "All":
+            sb_rows = self.conn.execute(
+                """
+                SELECT
+                    COALESCE(sport_type, type, 'Unknown') AS sport,
+                    COUNT(*) AS sessions,
+                    COALESCE(SUM(distance), 0) / 1000.0 AS distance_km,
+                    COALESCE(SUM(moving_time), 0) AS moving_time_sec
+                FROM activities
+                WHERE start_epoch IS NOT NULL AND start_epoch >= ?
+                GROUP BY sport
+                ORDER BY moving_time_sec DESC
+                LIMIT 10
+                """,
+                (cutoff_365d,),
+            ).fetchall()
+            sport_breakdown_365d = [
+                {
+                    "sport": r["sport"],
+                    "sessions": int(r["sessions"] or 0),
+                    "distance_km": round(float(r["distance_km"] or 0.0), 1),
+                    "moving_hours": round(float(r["moving_time_sec"] or 0) / 3600.0, 1),
+                }
+                for r in sb_rows
+            ]
+
+        return {
+            "sport": norm_sport,
+            "available_sports": available_sports,
+            "generated_reference_date": datetime.fromtimestamp(ref_epoch, tz=timezone.utc).strftime("%Y-%m-%d"),
+            "total_activities_all_time": total_all_time,
+            "latest_activity_epoch": latest_epoch,
+            "latest_activity_date": latest_date,
+            "latest_activity_name": latest_name,
+            "goal": self.get_coach_goal(norm_sport),
+            "windows": {
+                "last_7d": {
+                    "kpis": kpis_7d,
+                    "sessions": sessions_7d,
+                },
+                "last_30d": {
+                    "kpis": kpis_30d,
+                    "prev_30d_kpis": kpis_prev_30d,
+                    "weekly_breakdown": weekly_30d,
+                    "key_sessions": key_sessions_30d,
+                },
+                "last_365d": {
+                    "kpis": kpis_365d,
+                    "monthly_breakdown": monthly_365d,
+                    "sport_breakdown": sport_breakdown_365d,
+                },
+            },
+        }
+
+    def save_coach_insight(
+        self,
+        *,
+        sport: str,
+        language: str,
+        provider: str,
+        model: str,
+        goal: str | None,
+        latest_activity_epoch: int | None,
+        latest_activity_date: str | None,
+        data_summary: dict[str, Any],
+        report: dict[str, Any],
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        norm_sport = self._normalize_insight_sport(sport)
+        now = _utc_now_iso()
+        cur = self.conn.execute(
+            """
+            INSERT INTO coach_insights (
+                sport, language, provider, model, goal, generated_at,
+                latest_activity_epoch, latest_activity_date,
+                data_summary_json, report_json, input_tokens, output_tokens
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                norm_sport,
+                language,
+                provider,
+                model,
+                (goal or "").strip() or None,
+                now,
+                latest_activity_epoch,
+                latest_activity_date,
+                json.dumps(data_summary, ensure_ascii=False),
+                json.dumps(report, ensure_ascii=False),
+                input_tokens,
+                output_tokens,
+            ),
+        )
+        self.conn.commit()
+        insight_id = int(cur.lastrowid)
+        saved = self.get_coach_insight(insight_id)
+        assert saved is not None
+        return saved
+
+    @staticmethod
+    def _row_to_insight(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "sport": row["sport"],
+            "language": row["language"],
+            "provider": row["provider"],
+            "model": row["model"],
+            "goal": row["goal"] or "",
+            "generated_at": row["generated_at"],
+            "latest_activity_epoch": row["latest_activity_epoch"],
+            "latest_activity_date": row["latest_activity_date"],
+            "data_summary": json.loads(row["data_summary_json"]),
+            "report": json.loads(row["report_json"]),
+            "input_tokens": row["input_tokens"],
+            "output_tokens": row["output_tokens"],
+        }
+
+    def get_coach_insight(self, insight_id: int) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM coach_insights WHERE id = ?", (insight_id,)
+        ).fetchone()
+        return self._row_to_insight(row) if row else None
+
+    def list_coach_insights(
+        self, sport: str | None = None, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        norm_sport = self._normalize_insight_sport(sport)
+        rows = self.conn.execute(
+            """
+            SELECT * FROM coach_insights
+            WHERE sport = ?
+            ORDER BY generated_at DESC, id DESC
+            LIMIT ?
+            """,
+            (norm_sport, limit),
+        ).fetchall()
+        return [self._row_to_insight(r) for r in rows]
+
+    def delete_coach_insight(self, insight_id: int) -> bool:
+        cur = self.conn.execute(
+            "DELETE FROM coach_insights WHERE id = ?", (insight_id,)
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    # ---------- Personal Bests & Records ----------
+
+    def get_records_analytics(
+        self,
+        sport: str | None = None,
+        year: int | None = None,
+    ) -> dict[str, Any]:
+        """Compute session records, volume/streak records, Strava best efforts (with Top 3), and races."""
+        norm_sport = self._normalize_insight_sport(sport)
+
+        available_sports = [
+            r["sport"]
+            for r in self.conn.execute(
+                """
+                SELECT COALESCE(sport_type, type, 'Unknown') AS sport, COUNT(*) AS cnt
+                FROM activities
+                GROUP BY sport
+                ORDER BY cnt DESC, sport ASC
+                """
+            ).fetchall()
+            if r["sport"]
+        ]
+
+        # Default to the most practiced sport rather than mixing unrelated sports
+        if norm_sport == "All" and available_sports:
+            norm_sport = available_sports[0]
+
+        yr_where = ""
+        yr_params: list[Any] = []
+        if norm_sport != "All":
+            yr_where = "AND COALESCE(sport_type, type, 'Unknown') = ?"
+            yr_params = [norm_sport]
+        available_years = [
+            int(r["yr"])
+            for r in self.conn.execute(
+                f"""
+                SELECT DISTINCT substr(start_date_local, 1, 4) AS yr
+                FROM activities
+                WHERE start_date_local IS NOT NULL AND length(start_date_local) >= 4 {yr_where}
+                ORDER BY yr DESC
+                """,
+                yr_params,
+            ).fetchall()
+            if r["yr"] and str(r["yr"]).isdigit()
+        ]
+
+        def _build_where(filter_year: int | None) -> tuple[str, list[Any]]:
+            clauses: list[str] = []
+            p: list[Any] = []
+            if norm_sport != "All":
+                clauses.append("COALESCE(sport_type, type, 'Unknown') = ?")
+                p.append(norm_sport)
+            if filter_year is not None:
+                clauses.append("substr(start_date_local, 1, 4) = ?")
+                p.append(str(filter_year))
+            return ("WHERE " + " AND ".join(clauses)) if clauses else "", p
+
+        where_sql, params = _build_where(year)
+
+        def _top_activity(order_expr: str, extra_cond: str) -> dict[str, Any] | None:
+            w = f"{where_sql} AND {extra_cond}" if where_sql else f"WHERE {extra_cond}"
+            row = self.conn.execute(
+                f"""
+                SELECT
+                    id, name, COALESCE(sport_type, type, 'Unknown') AS sport,
+                    start_date_local, distance, moving_time, total_elevation_gain,
+                    average_speed, average_heartrate, suffer_score,
+                    average_watts, weighted_average_watts
+                FROM activities
+                {w}
+                ORDER BY {order_expr} DESC, start_epoch DESC
+                LIMIT 1
+                """,
+                params,
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "activity_id": int(row["id"]),
+                "name": row["name"] or "Untitled",
+                "sport": row["sport"],
+                "date": str(row["start_date_local"] or "")[:10],
+                "distance_km": round(float(row["distance"] or 0.0) / 1000.0, 2),
+                "moving_time": int(row["moving_time"] or 0),
+                "elevation_m": round(float(row["total_elevation_gain"] or 0.0)),
+                "average_speed": round(float(row["average_speed"]), 3) if row["average_speed"] else None,
+                "average_heartrate": round(float(row["average_heartrate"]), 1) if row["average_heartrate"] else None,
+                "suffer_score": round(float(row["suffer_score"]), 1) if row["suffer_score"] else None,
+                "watts": round(float(row["weighted_average_watts"] or row["average_watts"]), 1)
+                if (row["weighted_average_watts"] or row["average_watts"])
+                else None,
+            }
+
+        # Minimum distance threshold for "fastest session" so tiny warmups/sprints don't skew it
+        if norm_sport in ("Run", "TrailRun", "VirtualRun"):
+            min_fast_dist = 3000.0
+        elif norm_sport in ("Ride", "GravelRide", "MountainBikeRide", "VirtualRide"):
+            min_fast_dist = 10000.0
+        elif norm_sport == "Swim":
+            min_fast_dist = 400.0
+        else:
+            min_fast_dist = 1500.0
+
+        session_records = {
+            "longest_distance": _top_activity("distance", "distance > 0"),
+            "longest_duration": _top_activity("moving_time", "moving_time > 0"),
+            "biggest_climb": _top_activity("total_elevation_gain", "total_elevation_gain > 0"),
+            "fastest_session": _top_activity(
+                "average_speed", f"average_speed > 0.2 AND distance >= {min_fast_dist}"
+            ),
+            "highest_effort": _top_activity("suffer_score", "suffer_score > 0"),
+            "highest_power": _top_activity(
+                "COALESCE(weighted_average_watts, average_watts)",
+                "COALESCE(weighted_average_watts, average_watts) > 0 AND moving_time >= 600",
+            ),
+        }
+
+        # Volume & Streak Records
+        bm_row = self.conn.execute(
+            f"""
+            SELECT
+                substr(start_date_local, 1, 7) AS ym,
+                COUNT(*) AS sessions,
+                COALESCE(SUM(distance), 0.0) / 1000.0 AS distance_km,
+                COALESCE(SUM(moving_time), 0) / 3600.0 AS moving_hours,
+                COALESCE(SUM(total_elevation_gain), 0.0) AS elevation_m
+            FROM activities
+            {where_sql}
+            GROUP BY ym
+            HAVING ym IS NOT NULL AND length(ym) = 7
+            ORDER BY distance_km DESC, moving_hours DESC
+            LIMIT 1
+            """,
+            params,
+        ).fetchone()
+        best_month = (
+            {
+                "month": bm_row["ym"],
+                "sessions": int(bm_row["sessions"] or 0),
+                "distance_km": round(float(bm_row["distance_km"] or 0.0), 1),
+                "moving_hours": round(float(bm_row["moving_hours"] or 0.0), 1),
+                "elevation_m": round(float(bm_row["elevation_m"] or 0.0)),
+            }
+            if bm_row
+            else None
+        )
+
+        bw_row = self.conn.execute(
+            f"""
+            SELECT
+                strftime('%Y-W%W', start_date_local) AS wk,
+                MIN(substr(start_date_local, 1, 10)) AS week_start,
+                COUNT(*) AS sessions,
+                COALESCE(SUM(distance), 0.0) / 1000.0 AS distance_km,
+                COALESCE(SUM(moving_time), 0) / 3600.0 AS moving_hours
+            FROM activities
+            {where_sql}
+            GROUP BY wk
+            HAVING wk IS NOT NULL
+            ORDER BY distance_km DESC, moving_hours DESC
+            LIMIT 1
+            """,
+            params,
+        ).fetchone()
+        best_week = (
+            {
+                "week": bw_row["wk"],
+                "week_start": bw_row["week_start"],
+                "sessions": int(bw_row["sessions"] or 0),
+                "distance_km": round(float(bw_row["distance_km"] or 0.0), 1),
+                "moving_hours": round(float(bw_row["moving_hours"] or 0.0), 1),
+            }
+            if bw_row
+            else None
+        )
+
+        # Longest consecutive active days streak
+        day_rows = self.conn.execute(
+            f"""
+            SELECT DISTINCT substr(start_date_local, 1, 10) AS d
+            FROM activities
+            {where_sql}
+            ORDER BY d ASC
+            """,
+            params,
+        ).fetchall()
+        best_streak_len = 0
+        best_streak_start: str | None = None
+        best_streak_end: str | None = None
+        cur_len = 0
+        cur_start: str | None = None
+        prev_ord: int | None = None
+        for dr in day_rows:
+            d_str = dr["d"]
+            if not d_str or len(d_str) < 10:
+                continue
+            try:
+                d_ord = datetime.strptime(d_str, "%Y-%m-%d").toordinal()
+            except ValueError:
+                continue
+            if prev_ord is not None and d_ord == prev_ord + 1:
+                cur_len += 1
+            else:
+                cur_len = 1
+                cur_start = d_str
+            if cur_len > best_streak_len:
+                best_streak_len = cur_len
+                best_streak_start = cur_start
+                best_streak_end = d_str
+            prev_ord = d_ord
+
+        volume_records = {
+            "best_month": best_month,
+            "best_week": best_week,
+            "longest_streak": (
+                {
+                    "days": best_streak_len,
+                    "start_date": best_streak_start,
+                    "end_date": best_streak_end,
+                }
+                if best_streak_len > 0
+                else None
+            ),
+        }
+
+        # Standard Distance Best Efforts from raw_detail_json (All-Time + selected Year comparison + Top 3)
+        all_where, all_params = _build_where(None)
+        be_where = f"{all_where} AND raw_detail_json IS NOT NULL" if all_where else "WHERE raw_detail_json IS NOT NULL"
+        detail_rows = self.conn.execute(
+            f"""
+            SELECT id, name, COALESCE(sport_type, type, 'Unknown') AS sport,
+                   start_date_local, updated_at, raw_detail_json
+            FROM activities
+            {be_where}
+            """,
+            all_params,
+        ).fetchall()
+
+        all_efforts_by_dist: dict[str, list[dict[str, Any]]] = {}
+        year_efforts_by_dist: dict[str, list[dict[str, Any]]] = {}
+        target_year_str = str(year) if year is not None else None
+
+        for dr in detail_rows:
+            aid = int(dr["id"])
+            upd = str(dr["updated_at"] or "")
+            cache_key = (aid, upd)
+            parsed_efforts = _BEST_EFFORTS_CACHE.get(cache_key)
+            if parsed_efforts is None:
+                parsed_efforts = []
+                try:
+                    raw = json.loads(dr["raw_detail_json"])
+                    for ef in raw.get("best_efforts") or []:
+                        if not isinstance(ef, dict):
+                            continue
+                        raw_name = str(ef.get("name") or "").strip()
+                        canon = _CANONICAL_EFFORT_MAP.get(raw_name.lower().replace("-", " ").strip())
+                        if not canon:
+                            continue
+                        canon_name, canon_dist = canon
+                        elapsed = int(ef.get("elapsed_time") or 0)
+                        moving = int(ef.get("moving_time") or elapsed)
+                        dist_m = float(ef.get("distance") or canon_dist)
+                        if elapsed <= 0 or dist_m <= 0:
+                            continue
+                        parsed_efforts.append(
+                            {
+                                "distance_name": canon_name,
+                                "distance_m": canon_dist,
+                                "elapsed_time": elapsed,
+                                "moving_time": moving,
+                                "speed_mps": round(dist_m / elapsed, 3),
+                            }
+                        )
+                except Exception:
+                    parsed_efforts = []
+                _BEST_EFFORTS_CACHE[cache_key] = parsed_efforts
+
+            if not parsed_efforts:
+                continue
+
+            date_str = str(dr["start_date_local"] or "")[:10]
+            act_name = dr["name"] or "Untitled"
+            act_sport = dr["sport"]
+            in_year = target_year_str is None or date_str.startswith(target_year_str)
+
+            for ef in parsed_efforts:
+                entry = {
+                    "activity_id": aid,
+                    "activity_name": act_name,
+                    "sport": act_sport,
+                    "date": date_str,
+                    "elapsed_time": ef["elapsed_time"],
+                    "moving_time": ef["moving_time"],
+                    "speed_mps": ef["speed_mps"],
+                }
+                all_efforts_by_dist.setdefault(ef["distance_name"], []).append(entry)
+                if in_year:
+                    year_efforts_by_dist.setdefault(ef["distance_name"], []).append(entry)
+
+        def _dedupe_top3(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            sorted_entries = sorted(entries, key=lambda x: (x["elapsed_time"], x["date"]))
+            top: list[dict[str, Any]] = []
+            seen_acts: set[int] = set()
+            for item in sorted_entries:
+                if item["activity_id"] in seen_acts:
+                    continue
+                seen_acts.add(item["activity_id"])
+                top.append(item)
+                if len(top) >= 3:
+                    break
+            return top
+
+        best_efforts: list[dict[str, Any]] = []
+        for canon_name, canon_dist in _CANONICAL_EFFORT_ORDER:
+            all_list = all_efforts_by_dist.get(canon_name)
+            if not all_list:
+                continue
+            all_top3 = _dedupe_top3(all_list)
+            all_best = all_top3[0]
+            if year is not None:
+                yr_list = year_efforts_by_dist.get(canon_name) or []
+                yr_top3 = _dedupe_top3(yr_list)
+                period_best = yr_top3[0] if yr_top3 else None
+                delta_sec = (
+                    period_best["elapsed_time"] - all_best["elapsed_time"]
+                    if period_best is not None
+                    else None
+                )
+                is_pr = bool(
+                    period_best is not None and period_best["activity_id"] == all_best["activity_id"]
+                )
+            else:
+                yr_top3 = all_top3
+                period_best = all_best
+                delta_sec = 0
+                is_pr = True
+
+            best_efforts.append(
+                {
+                    "distance_name": canon_name,
+                    "distance_m": canon_dist,
+                    "all_time_best": all_best,
+                    "period_best": period_best,
+                    "delta_sec": delta_sec,
+                    "is_all_time_pr": is_pr,
+                    "top3": yr_top3,
+                    "all_time_top3": all_top3,
+                    "attempts_count": len(year_efforts_by_dist.get(canon_name) or []) if year is not None else len(all_list),
+                }
+            )
+
+        return {
+            "filters": {
+                "sport": norm_sport,
+                "year": year,
+                "available_sports": available_sports,
+                "available_years": available_years,
+            },
+            "session_records": session_records,
+            "volume_records": volume_records,
+            "best_efforts": best_efforts,
         }

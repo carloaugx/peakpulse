@@ -13,6 +13,9 @@ class Settings:
     client_secret: str | None
     data_dir: Path
     oauth_port: int = 8000
+    gemini_api_key: str | None = None
+    openai_api_key: str | None = None
+    anthropic_api_key: str | None = None
 
     @property
     def db_path(self) -> Path:
@@ -50,4 +53,7 @@ def load_settings(data_dir: Path | None = None) -> Settings:
         client_secret=os.getenv("STRAVA_CLIENT_SECRET") or None,
         data_dir=resolved_dir.resolve(),
         oauth_port=port,
+        gemini_api_key=os.getenv("GEMINI_API_KEY") or None,
+        openai_api_key=os.getenv("OPENAI_API_KEY") or None,
+        anthropic_api_key=os.getenv("ANTHROPIC_API_KEY") or None,
     )

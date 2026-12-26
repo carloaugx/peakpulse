@@ -20,6 +20,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from peakpulse.auth import load_tokens
+from peakpulse.coach import CoachError, generate_coach_insight, list_providers
 from peakpulse.config import Settings, load_settings
 from peakpulse.storage import Storage
 from peakpulse.sync_manager import SyncManager
@@ -43,6 +44,19 @@ class ResolvePlaceRequest(BaseModel):
 
 class AppSettingsRequest(BaseModel):
     auto_sync_on_startup: bool
+
+
+class CoachGoalRequest(BaseModel):
+    sport: str = "All"
+    goal: str = Field(default="", max_length=600)
+
+
+class GenerateInsightRequest(BaseModel):
+    sport: str = "All"
+    provider: Literal["gemini", "openai", "anthropic"]
+    model: Optional[str] = Field(default=None, max_length=120)
+    language: Literal["it", "en"] = "it"
+    goal: Optional[str] = Field(default=None, max_length=600)
 
 
 def _format_nominatim_label(payload: dict[str, Any]) -> str | None:
@@ -120,7 +134,7 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
 
         threading.Thread(target=_delayed_startup_sync, name="peakpulse-autosync", daemon=True).start()
 
-    app = FastAPI(title="PeakPulse", version="0.1.0", docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title="PeakPulse", version="0.5.0", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(
         TrustedHostMiddleware,
         allowed_hosts=["127.0.0.1", "localhost", "testserver"],
@@ -198,6 +212,104 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
     ) -> dict[str, Any]:
         with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
             return storage.get_overview_analytics(sport=sport, year=year)
+
+    @app.get("/api/records")
+    def api_records(
+        sport: Optional[str] = Query(default=None),
+        year: Optional[int] = Query(default=None),
+    ) -> dict[str, Any]:
+        with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
+            return storage.get_records_analytics(sport=sport, year=year)
+
+    @app.get("/api/insights")
+    def api_insights(
+        sport: Optional[str] = Query(default=None),
+    ) -> dict[str, Any]:
+        with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
+            context = storage.get_insight_context(sport=sport)
+            history = storage.list_coach_insights(sport=context["sport"], limit=25)
+            new_since_latest = 0
+            if history:
+                new_since_latest = storage.count_new_activities_since(
+                    context["sport"], history[0].get("latest_activity_epoch")
+                )
+        return {
+            "context": context,
+            "providers": list_providers(resolved_settings, fetch_live=True),
+            "history": history,
+            "new_activities_since_latest": new_since_latest,
+        }
+
+    @app.post("/api/insights/goal")
+    def api_insights_goal(req: CoachGoalRequest) -> dict[str, Any]:
+        with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
+            saved_goal = storage.set_coach_goal(req.sport, req.goal)
+        return {"ok": True, "sport": req.sport, "goal": saved_goal}
+
+    @app.post("/api/insights/generate")
+    def api_insights_generate(req: GenerateInsightRequest) -> dict[str, Any]:
+        with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
+            if req.goal is not None:
+                storage.set_coach_goal(req.sport, req.goal)
+            context = storage.get_insight_context(sport=req.sport)
+
+        if context["total_activities_all_time"] == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="No activities found for this sport yet. Sync some workouts first.",
+            )
+
+        effective_goal = req.goal if req.goal is not None else context["goal"]
+        try:
+            result = generate_coach_insight(
+                settings=resolved_settings,
+                context=context,
+                provider=req.provider,
+                model=req.model,
+                language=req.language,
+                goal=effective_goal,
+            )
+        except CoachError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+        data_summary = {
+            "reference_date": context["generated_reference_date"],
+            "latest_activity_date": context["latest_activity_date"],
+            "latest_activity_name": context["latest_activity_name"],
+            "last_7d": context["windows"]["last_7d"]["kpis"],
+            "last_30d": context["windows"]["last_30d"]["kpis"],
+            "last_365d": context["windows"]["last_365d"]["kpis"],
+        }
+
+        with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
+            saved = storage.save_coach_insight(
+                sport=context["sport"],
+                language=req.language,
+                provider=result.provider,
+                model=result.model,
+                goal=effective_goal,
+                latest_activity_epoch=context["latest_activity_epoch"],
+                latest_activity_date=context["latest_activity_date"],
+                data_summary=data_summary,
+                report=result.report,
+                input_tokens=result.input_tokens,
+                output_tokens=result.output_tokens,
+            )
+            history = storage.list_coach_insights(sport=context["sport"], limit=25)
+
+        return {
+            "insight": saved,
+            "history": history,
+            "new_activities_since_latest": 0,
+        }
+
+    @app.delete("/api/insights/{insight_id}")
+    def api_insights_delete(insight_id: int) -> dict[str, Any]:
+        with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
+            deleted = storage.delete_coach_insight(insight_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Insight not found")
+        return {"ok": True, "deleted_id": insight_id}
 
     @app.get("/api/monthly")
     def api_monthly(
