@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ipaddress
 import time
+import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterator
@@ -11,6 +13,23 @@ from peakpulse.auth import TokenData, ensure_valid_tokens
 from peakpulse.config import Settings
 
 STRAVA_API_BASE = "https://www.strava.com/api/v3"
+_MAX_PHOTO_BYTES = 25 * 1024 * 1024
+
+
+def _validate_external_https_url(url: str) -> None:
+    """Ensure a photo URL uses HTTPS and does not target loopback/private literals."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError(f"Refusing non-HTTPS photo URL: {url}")
+    host = parsed.hostname.lower()
+    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+        raise ValueError(f"Refusing local photo URL host: {host}")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return
+    if not ip.is_global:
+        raise ValueError(f"Refusing non-global photo URL IP: {host}")
 
 STREAM_KEYS = [
     "time",
@@ -90,9 +109,15 @@ class StravaClient:
         self.rate_limit = RateLimitInfo()
         self._tokens: TokenData | None = None
         self._http = httpx.Client(base_url=STRAVA_API_BASE, timeout=30.0)
+        self._cdn_http = httpx.Client(
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) PeakPulse/0.7"},
+            timeout=30.0,
+            follow_redirects=True,
+        )
 
     def close(self) -> None:
         self._http.close()
+        self._cdn_http.close()
 
     def __enter__(self) -> StravaClient:
         return self
@@ -211,3 +236,33 @@ class StravaClient:
             params=params,
             allow_404=True,
         )
+
+    def get_activity_photos(self, activity_id: int, size: int = 2048) -> list[dict[str, Any]] | None:
+        """Fetch all photos for an activity via Strava's v3 activity photos endpoint."""
+        params = {
+            "size": str(size),
+            "photo_sources": "true",
+        }
+        result = self._request(
+            "GET",
+            f"/activities/{activity_id}/photos",
+            params=params,
+            allow_404=True,
+        )
+        return result if isinstance(result, list) else None
+
+    def download_photo_bytes(self, url: str) -> tuple[bytes, str | None]:
+        """Download a photo binary from Strava's CDN (does not count toward Strava API quota)."""
+        _validate_external_https_url(url)
+        chunks: list[bytes] = []
+        total = 0
+        with self._cdn_http.stream("GET", url) as resp:
+            _validate_external_https_url(str(resp.url))
+            resp.raise_for_status()
+            content_type = resp.headers.get("content-type")
+            for chunk in resp.iter_bytes(chunk_size=65536):
+                total += len(chunk)
+                if total > _MAX_PHOTO_BYTES:
+                    raise ValueError(f"Photo exceeds {_MAX_PHOTO_BYTES} bytes limit")
+                chunks.append(chunk)
+        return b"".join(chunks), content_type

@@ -252,3 +252,171 @@ def test_short_term_rate_limit_resets_after_wait(tmp_path: Path, monkeypatch: An
         assert waited == [12]
         assert report.details_synced == 2
         assert report.stopped_by_rate_limit is None
+
+
+def test_sync_photos_phase_and_resync_on_new_photos(tmp_path: Path) -> None:
+    console = Console(quiet=True)
+
+    class _PhotoStravaClient(_FakeStravaClient):
+        def __init__(self, photo_count: int = 2) -> None:
+            super().__init__()
+            self.photo_count = photo_count
+            self.photo_calls: list[int] = []
+            self.download_calls: list[str] = []
+
+        def iter_activities(
+            self,
+            after: int | None = None,
+            before: int | None = None,
+            per_page: int = 200,
+        ):
+            self.last_after = after
+            yield [
+                {
+                    "id": 101,
+                    "name": "Morning Run with Photos",
+                    "sport_type": "Run",
+                    "type": "Run",
+                    "start_date": "2026-05-01T07:00:00Z",
+                    "start_date_local": "2026-05-01T09:00:00Z",
+                    "distance": 10000.0,
+                    "moving_time": 3000,
+                    "total_photo_count": self.photo_count,
+                },
+                {
+                    "id": 102,
+                    "name": "No Photo Ride",
+                    "sport_type": "Ride",
+                    "type": "Ride",
+                    "start_date": "2026-05-02T07:00:00Z",
+                    "start_date_local": "2026-05-02T09:00:00Z",
+                    "distance": 20000.0,
+                    "moving_time": 3600,
+                    "total_photo_count": 0,
+                },
+            ]
+
+        def get_activity_photos(self, activity_id: int, size: int = 2048) -> list[dict[str, Any]]:
+            self.photo_calls.append(activity_id)
+            photos = [
+                {
+                    "unique_id": "photo-a",
+                    "activity_id": activity_id,
+                    "caption": "Sunrise",
+                    "created_at_local": "2026-05-01T09:15:00Z",
+                    "default_photo": True,
+                    "urls": {"600": "https://cdn.example/a-600.jpg", "2048": "https://cdn.example/a-2048.jpg"},
+                },
+                {
+                    "unique_id": "photo-b",
+                    "activity_id": activity_id,
+                    "caption": "",
+                    "created_at_local": "2026-05-01T09:30:00Z",
+                    "default_photo": False,
+                    "urls": {"2048": "https://cdn.example/b-2048.jpg"},
+                },
+            ]
+            if self.photo_count >= 3:
+                photos.append(
+                    {
+                        "unique_id": "photo-c",
+                        "activity_id": activity_id,
+                        "caption": "Finish",
+                        "created_at_local": "2026-05-01T09:50:00Z",
+                        "default_photo": False,
+                        "urls": {"2048": "https://cdn.example/c-2048.jpg"},
+                    }
+                )
+            return photos
+
+        def download_photo_bytes(self, url: str) -> tuple[bytes, str | None]:
+            self.download_calls.append(url)
+            return b"\xff\xd8\xff\xe0fake-jpeg-bytes", "image/jpeg"
+
+    with Storage(tmp_path / "peakpulse.db", tmp_path / "streams") as storage:
+        # 1. Default include_photos=False does not touch photos endpoint
+        c_off = _PhotoStravaClient(photo_count=2)
+        rep_off = run_sync(c_off, storage, console, include_details=False, include_streams=False, include_photos=False)
+        assert c_off.photo_calls == []
+        assert rep_off.photos_downloaded == 0
+
+        # 2. Enabling include_photos=True fetches ONLY activity 101 (skips 102 with 0 photos)
+        c_on = _PhotoStravaClient(photo_count=2)
+        rep_on = run_sync(c_on, storage, console, include_details=False, include_streams=False, include_photos=True)
+        assert c_on.photo_calls == [101]
+        assert c_on.download_calls == ["https://cdn.example/a-2048.jpg", "https://cdn.example/b-2048.jpg"]
+        assert rep_on.photos_synced == 1
+        assert rep_on.photos_downloaded == 2
+
+        stats = storage.get_stats()
+        assert stats["photos_count"] == 2
+        assert stats["photos_bytes"] > 0
+
+        # 3. Subsequent sync with same count does not re-call photos endpoint
+        c_again = _PhotoStravaClient(photo_count=2)
+        rep_again = run_sync(c_again, storage, console, include_details=False, include_streams=False, include_photos=True)
+        assert c_again.photo_calls == []
+        assert rep_again.photos_downloaded == 0
+
+        # 4. If user adds a 3rd photo on Strava, only the new photo is downloaded
+        c_new = _PhotoStravaClient(photo_count=3)
+        rep_new = run_sync(c_new, storage, console, include_details=False, include_streams=False, include_photos=True)
+        assert c_new.photo_calls == [101]
+        assert c_new.download_calls == ["https://cdn.example/c-2048.jpg"]
+        assert rep_new.photos_downloaded == 1
+        assert storage.get_stats()["photos_count"] == 3
+
+
+def test_legacy_db_migration_adds_photo_columns_and_index(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE activities (
+            id INTEGER PRIMARY KEY,
+            name TEXT,
+            sport_type TEXT,
+            type TEXT,
+            start_date TEXT,
+            start_date_local TEXT,
+            start_epoch INTEGER,
+            distance REAL,
+            workout_type INTEGER,
+            detail_synced_at TEXT,
+            streams_synced_at TEXT,
+            raw_summary_json TEXT,
+            raw_detail_json TEXT,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO activities (id, name, start_epoch, raw_summary_json, updated_at)
+        VALUES (901, 'Old Run', 1700000000, '{"id":901,"total_photo_count":2}', '2026-01-01T00:00:00Z');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    with Storage(db_path, tmp_path / "streams") as storage:
+        missing = storage.get_activities_missing_photos()
+        assert len(missing) == 1
+        assert missing[0]["id"] == 901
+        assert missing[0]["total_photo_count"] == 2
+
+
+def test_photo_url_ssrf_validation() -> None:
+    import pytest
+    from peakpulse.client import _validate_external_https_url
+
+    _validate_external_https_url("https://dgalywyr863hv.cloudfront.net/pictures/1/2048.jpg")
+
+    for bad_url in (
+        "http://dgalywyr863hv.cloudfront.net/pictures/1.jpg",
+        "https://localhost:8765/api/status",
+        "https://127.0.0.1/secret",
+        "https://169.254.169.254/latest/meta-data",
+        "https://192.168.1.10/photo.jpg",
+        "file:///etc/passwd",
+    ):
+        with pytest.raises(ValueError):
+            _validate_external_https_url(bad_url)

@@ -123,6 +123,7 @@ def sync(
         with Storage(settings.db_path, settings.streams_dir) as storage, StravaClient(
             settings
         ) as client:
+            photos_enabled = storage.get_sync_state("photos_enabled") == "true"
             report = run_sync(
                 client=client,
                 storage=storage,
@@ -131,6 +132,7 @@ def sync(
                 lookback_days=lookback_days,
                 include_details=include_details,
                 include_streams=include_streams,
+                include_photos=(not summary_only and photos_enabled),
                 limit=limit,
                 wait_on_short_limit=wait,
             )
@@ -154,6 +156,8 @@ def sync(
     table.add_row("Details/laps synced", str(report.details_synced))
     table.add_row("Parquet streams synced", str(report.streams_synced))
     table.add_row("Per-second points saved", f"{report.stream_points_saved:,}")
+    if report.photos_synced or report.photos_downloaded:
+        table.add_row("Photos downloaded", str(report.photos_downloaded))
     table.add_row("Total local activities", str(stats["total_activities"]))
     table.add_row(
         "Details coverage",
@@ -216,9 +220,12 @@ def status(
     table.add_row("Newest activity", str(stats["newest_activity"] or "-"))
     table.add_row("SQLite size", _fmt_bytes(stats["db_bytes"]))
     table.add_row("Parquet streams size", _fmt_bytes(stats["parquet_bytes"]))
+    if stats.get("photos_count"):
+        table.add_row("Saved photos", str(stats["photos_count"]))
+        table.add_row("Photos size", _fmt_bytes(stats.get("photos_bytes", 0)))
     table.add_row(
         "Total disk usage",
-        _fmt_bytes(stats["db_bytes"] + stats["parquet_bytes"]),
+        _fmt_bytes(stats["db_bytes"] + stats["parquet_bytes"] + stats.get("photos_bytes", 0)),
     )
     console.print(table)
 

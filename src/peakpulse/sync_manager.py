@@ -91,6 +91,7 @@ class SyncManager:
         lookback_days: int = 7,
         include_details: bool = True,
         include_streams: bool = True,
+        include_photos: bool = False,
         limit: int | None = None,
         wait_on_short_limit: bool = True,
     ) -> tuple[bool, str]:
@@ -117,7 +118,7 @@ class SyncManager:
                     "level": "info",
                     "text": (
                         f"Started sync (full={full}, details={include_details}, "
-                        f"streams={include_streams}, limit={limit or 'all'})"
+                        f"streams={include_streams}, photos={include_photos}, limit={limit or 'all'})"
                     ),
                 }
             )
@@ -137,6 +138,7 @@ class SyncManager:
                         lookback_days=lookback_days,
                         include_details=include_details,
                         include_streams=include_streams,
+                        include_photos=include_photos,
                         limit=limit,
                         wait_on_short_limit=wait_on_short_limit,
                         stop_event=self._stop_event,
@@ -179,9 +181,15 @@ class SyncManager:
                         )
                     else:
                         self._state["phase"] = "completed"
+                        photo_suffix = (
+                            f", {report.photos_downloaded} photos"
+                            if report.photos_downloaded > 0
+                            else ""
+                        )
                         self._state["message"] = (
                             f"Sync completed: +{report.summaries_inserted} new, "
-                            f"{report.details_synced} details, {report.streams_synced} streams."
+                            f"{report.details_synced} details, {report.streams_synced} streams"
+                            f"{photo_suffix}."
                         )
                         self._logs.append(
                             {

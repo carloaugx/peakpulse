@@ -104,6 +104,45 @@ def test_web_api_overview_activities_streams_and_status(tmp_path: Path) -> None:
     assert r.headers.get("X-Content-Type-Options") == "nosniff"
     assert r.headers.get("X-Frame-Options") == "DENY"
 
+    # Extended persistent settings (color_scheme, unit_system, insights_enabled, default_sport, coach_language)
+    cfg = client.get("/api/settings").json()
+    assert cfg["color_scheme"] == "auto"
+    assert cfg["unit_system"] == "metric"
+    assert cfg["insights_enabled"] is True
+    assert cfg["default_sport"] == "All"
+    assert cfg["coach_language"] == "it"
+    assert cfg["available_sports"] == ["Run"]
+
+    updated = client.post(
+        "/api/settings",
+        json={
+            "color_scheme": "dark",
+            "unit_system": "imperial",
+            "insights_enabled": False,
+            "default_sport": "Run",
+            "coach_language": "en",
+        },
+    )
+    assert updated.status_code == 200
+    u = updated.json()
+    assert u["color_scheme"] == "dark"
+    assert u["unit_system"] == "imperial"
+    assert u["insights_enabled"] is False
+    assert u["default_sport"] == "Run"
+    assert u["coach_language"] == "en"
+    assert u["auto_sync_on_startup"] is False  # unchanged partial update preserved
+
+    # Verify persistence across a fresh app instance (simulating restart)
+    app_restarted = create_app(settings, enable_startup_sync=False)
+    client2 = TestClient(app_restarted)
+    persisted = client2.get("/api/settings").json()
+    assert persisted["color_scheme"] == "dark"
+    assert persisted["unit_system"] == "imperial"
+    assert persisted["insights_enabled"] is False
+    assert persisted["default_sport"] == "Run"
+    assert persisted["coach_language"] == "en"
+    assert persisted["auto_sync_on_startup"] is False
+
     # Cross-origin POST protection
     blocked = client.post(
         "/api/settings",
@@ -144,3 +183,66 @@ def test_web_api_overview_activities_streams_and_status(tmp_path: Path) -> None:
     assert filtered_map["stats"]["gps_activities"] == 1
     assert len(filtered_map["routes"]) == 1
     assert filtered_map["routes"][0]["id"] == 502
+
+    # Photos setting defaults to False and persists when toggled
+    assert client.get("/api/settings").json()["photos_enabled"] is False
+    toggled = client.post("/api/settings", json={"photos_enabled": True})
+    assert toggled.status_code == 200
+    assert toggled.json()["photos_enabled"] is True
+
+    # Seed a cached place with province and a real high-res JPEG, verify city-only output & thumbnailing
+    import io
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (1600, 1200), color=(20, 120, 220)).save(buf, format="JPEG", quality=90)
+    full_jpeg_bytes = buf.getvalue()
+
+    with Storage(settings.db_path, settings.streams_dir) as storage:
+        storage.set_cached_place_label(45.4642, 9.19, "Siziano, Province of Pavia")
+        _, rel_path, size = storage.save_photo_file(
+            502, "2026-06-15T08:00:00Z", "uid-gal-1", full_jpeg_bytes, "image/jpeg"
+        )
+        storage.upsert_activity_photo(
+            502,
+            {
+                "unique_id": "uid-gal-1",
+                "caption": "Morning view",
+                # Upload timestamp 5 days later: gallery must still use activity start date (2026-06-15)
+                "created_at_local": "2026-06-20T18:20:00Z",
+                "default_photo": True,
+            },
+            source_url="https://cdn.example/1.jpg",
+            local_path=rel_path,
+            file_size=size,
+        )
+
+    r = client.get("/api/photos")
+    assert r.status_code == 200
+    photos_payload = r.json()
+    assert photos_payload["total"] == 1
+    photo = photos_payload["items"][0]
+    assert photo["unique_id"] == "uid-gal-1"
+    assert photo["city"] == "Siziano"  # Only city, no province
+    assert photo["day_key"] == "2026-06-15"
+    assert photo["activity_id"] == 502
+    assert photo["thumb_url"] == "/api/photos/thumb/uid-gal-1"
+    assert photo["url"] == "/api/photos/file/uid-gal-1"
+
+    # Sport & city search filters work on /api/photos
+    assert client.get("/api/photos", params={"sport": "Ride"}).json()["total"] == 0
+    assert client.get("/api/photos", params={"sport": "Run"}).json()["total"] == 1
+    assert client.get("/api/photos", params={"search": "siziano"}).json()["total"] == 1
+    assert client.get("/api/photos", params={"search": "roma"}).json()["total"] == 0
+
+    # Thumbnail endpoint returns downscaled image (height 420), full endpoint returns original
+    thumb_resp = client.get("/api/photos/thumb/uid-gal-1")
+    assert thumb_resp.status_code == 200
+    with Image.open(io.BytesIO(thumb_resp.content)) as thumb_img:
+        assert thumb_img.size == (560, 420)
+
+    file_resp = client.get("/api/photos/file/uid-gal-1")
+    assert file_resp.status_code == 200
+    assert file_resp.content == full_jpeg_bytes
+    assert client.get("/api/photos/file/does-not-exist").status_code == 404
+    assert client.get("/api/photos/thumb/does-not-exist").status_code == 404

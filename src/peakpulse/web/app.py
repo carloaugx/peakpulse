@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import subprocess
 import threading
@@ -43,7 +44,63 @@ class ResolvePlaceRequest(BaseModel):
 
 
 class AppSettingsRequest(BaseModel):
-    auto_sync_on_startup: bool
+    auto_sync_on_startup: Optional[bool] = None
+    color_scheme: Optional[Literal["auto", "light", "dark"]] = None
+    unit_system: Optional[Literal["metric", "imperial"]] = None
+    photos_enabled: Optional[bool] = None
+    insights_enabled: Optional[bool] = None
+    default_sport: Optional[str] = Field(default=None, max_length=80)
+    coach_language: Optional[Literal["it", "en"]] = None
+
+
+_SYSTEM_THEME_CACHE: tuple[float, Literal["light", "dark"] | None] | None = None
+_SYSTEM_THEME_TTL_SEC = 15.0
+
+
+def _detect_system_theme() -> Literal["light", "dark"] | None:
+    """Best-effort OS color-scheme detection on Linux desktops (GNOME/GTK), cached briefly."""
+    global _SYSTEM_THEME_CACHE
+    now = time.monotonic()
+    if _SYSTEM_THEME_CACHE is not None and (now - _SYSTEM_THEME_CACHE[0]) < _SYSTEM_THEME_TTL_SEC:
+        return _SYSTEM_THEME_CACHE[1]
+
+    detected: Literal["light", "dark"] | None = None
+    gsettings = shutil.which("gsettings")
+    if gsettings:
+        try:
+            proc = subprocess.run(
+                [gsettings, "get", "org.gnome.desktop.interface", "color-scheme"],
+                capture_output=True,
+                text=True,
+                timeout=0.5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                val = proc.stdout.strip().strip("'\"").lower()
+                if "dark" in val:
+                    detected = "dark"
+                elif "light" in val:
+                    detected = "light"
+                elif val == "default":
+                    theme_proc = subprocess.run(
+                        [gsettings, "get", "org.gnome.desktop.interface", "gtk-theme"],
+                        capture_output=True,
+                        text=True,
+                        timeout=0.5,
+                        check=False,
+                    )
+                    if theme_proc.returncode == 0 and "dark" in theme_proc.stdout.lower():
+                        detected = "dark"
+                    else:
+                        detected = "light"
+        except Exception:
+            pass
+    if detected is None:
+        gtk_theme = (os.getenv("GTK_THEME") or "").lower()
+        if gtk_theme:
+            detected = "dark" if "dark" in gtk_theme else "light"
+    _SYSTEM_THEME_CACHE = (now, detected)
+    return detected
 
 
 class CoachGoalRequest(BaseModel):
@@ -114,10 +171,38 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
     resolved_settings.ensure_dirs()
     sync_manager = SyncManager(resolved_settings)
 
+    def _get_app_settings(storage: Storage) -> dict[str, Any]:
+        auto_sync = storage.get_sync_state("auto_sync_on_startup") != "false"
+        color_scheme = storage.get_sync_state("color_scheme")
+        if color_scheme not in ("auto", "light", "dark"):
+            color_scheme = "auto"
+        unit_system = storage.get_sync_state("unit_system")
+        if unit_system not in ("metric", "imperial"):
+            unit_system = "metric"
+        photos_enabled = storage.get_sync_state("photos_enabled") == "true"
+        insights_enabled = storage.get_sync_state("insights_enabled") != "false"
+        default_sport = (storage.get_sync_state("default_sport") or "").strip() or "All"
+        coach_language = storage.get_sync_state("coach_language")
+        if coach_language not in ("it", "en"):
+            coach_language = "it"
+        return {
+            "auto_sync_on_startup": auto_sync,
+            "color_scheme": color_scheme,
+            "unit_system": unit_system,
+            "photos_enabled": photos_enabled,
+            "insights_enabled": insights_enabled,
+            "default_sport": default_sport,
+            "coach_language": coach_language,
+            "system_theme": _detect_system_theme(),
+        }
+
     def _get_auto_sync_enabled() -> bool:
         with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
-            val = storage.get_sync_state("auto_sync_on_startup")
-            return val != "false"  # Enabled by default
+            return storage.get_sync_state("auto_sync_on_startup") != "false"  # Enabled by default
+
+    def _get_photos_enabled() -> bool:
+        with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
+            return storage.get_sync_state("photos_enabled") == "true"
 
     if enable_startup_sync and _get_auto_sync_enabled() and load_tokens(resolved_settings.tokens_path):
         def _delayed_startup_sync() -> None:
@@ -128,20 +213,21 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
                     lookback_days=7,
                     include_details=True,
                     include_streams=True,
+                    include_photos=_get_photos_enabled(),
                     limit=50,
                     wait_on_short_limit=False,
                 )
 
         threading.Thread(target=_delayed_startup_sync, name="peakpulse-autosync", daemon=True).start()
 
-    app = FastAPI(title="PeakPulse", version="0.5.0", docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title="PeakPulse", version="0.7.0", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(
         TrustedHostMiddleware,
         allowed_hosts=["127.0.0.1", "localhost", "testserver"],
     )
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     nominatim_client = httpx.Client(
-        headers={"User-Agent": "PeakPulse/0.1 (local personal sports analytics app)"},
+        headers={"User-Agent": "PeakPulse/0.7 (local personal sports analytics app)"},
         timeout=8.0,
     )
 
@@ -393,6 +479,37 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
             raise HTTPException(status_code=404, detail="Activity not found")
         return record
 
+    @app.get("/api/photos")
+    def api_photos(
+        sport: Optional[str] = Query(default=None),
+        year: Optional[int] = Query(default=None),
+        search: Optional[str] = Query(default=None),
+    ) -> dict[str, Any]:
+        with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
+            return storage.list_photos(sport=sport, year=year, search=search)
+
+    @app.get("/api/photos/thumb/{unique_id}")
+    def api_photo_thumb(unique_id: str) -> FileResponse:
+        with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
+            thumb_path = storage.get_or_create_photo_thumbnail(unique_id)
+        if not thumb_path:
+            raise HTTPException(status_code=404, detail="Photo not found")
+        return FileResponse(
+            thumb_path,
+            headers={"Cache-Control": "private, max-age=86400"},
+        )
+
+    @app.get("/api/photos/file/{unique_id}")
+    def api_photo_file(unique_id: str) -> FileResponse:
+        with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
+            file_path = storage.get_photo_file_path(unique_id)
+        if not file_path:
+            raise HTTPException(status_code=404, detail="Photo not found")
+        return FileResponse(
+            file_path,
+            headers={"Cache-Control": "private, max-age=86400"},
+        )
+
     @app.get("/api/activities/{activity_id}/streams")
     def api_activity_streams(
         activity_id: int,
@@ -408,31 +525,74 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
     def api_status() -> dict[str, Any]:
         with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
             stats = storage.get_stats()
+            app_settings = _get_app_settings(storage)
         return {
             "archive": stats,
             "data_dir": str(resolved_settings.data_dir),
             "auth": _get_auth_status(resolved_settings),
             "sync": sync_manager.get_snapshot(),
-            "settings": {"auto_sync_on_startup": _get_auto_sync_enabled()},
+            "settings": app_settings,
+        }
+
+    @app.get("/api/settings")
+    def api_get_settings() -> dict[str, Any]:
+        with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
+            app_settings = _get_app_settings(storage)
+            sports = [
+                r["sport"]
+                for r in storage.conn.execute(
+                    """
+                    SELECT COALESCE(sport_type, type, 'Unknown') AS sport, COUNT(*) AS cnt
+                    FROM activities
+                    GROUP BY sport
+                    ORDER BY cnt DESC, sport ASC
+                    """
+                ).fetchall()
+                if r["sport"]
+            ]
+        return {
+            **app_settings,
+            "available_sports": sports,
         }
 
     @app.post("/api/settings")
     def api_update_settings(req: AppSettingsRequest) -> dict[str, Any]:
         with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
-            storage.set_sync_state(
-                "auto_sync_on_startup", "true" if req.auto_sync_on_startup else "false"
-            )
-        return {"ok": True, "auto_sync_on_startup": req.auto_sync_on_startup}
+            if req.auto_sync_on_startup is not None:
+                storage.set_sync_state(
+                    "auto_sync_on_startup", "true" if req.auto_sync_on_startup else "false"
+                )
+            if req.color_scheme is not None:
+                storage.set_sync_state("color_scheme", req.color_scheme)
+            if req.unit_system is not None:
+                storage.set_sync_state("unit_system", req.unit_system)
+            if req.photos_enabled is not None:
+                storage.set_sync_state(
+                    "photos_enabled", "true" if req.photos_enabled else "false"
+                )
+            if req.insights_enabled is not None:
+                storage.set_sync_state(
+                    "insights_enabled", "true" if req.insights_enabled else "false"
+                )
+            if req.default_sport is not None:
+                cleaned = req.default_sport.strip() or "All"
+                storage.set_sync_state("default_sport", cleaned)
+            if req.coach_language is not None:
+                storage.set_sync_state("coach_language", req.coach_language)
+            updated = _get_app_settings(storage)
+        return {"ok": True, **updated}
 
     @app.post("/api/sync/start")
     def api_sync_start(req: SyncStartRequest) -> dict[str, Any]:
         full = req.mode == "full"
         summary_only = req.mode == "summary_only"
+        include_photos = not summary_only and _get_photos_enabled()
         ok, message = sync_manager.start_sync(
             full=full,
             lookback_days=req.lookback_days,
             include_details=not summary_only,
             include_streams=not summary_only,
+            include_photos=include_photos,
             limit=req.limit,
             wait_on_short_limit=req.wait_on_short_limit,
         )
@@ -452,17 +612,18 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
         async def _stream():
             tick = 0
             cached_stats: dict[str, Any] | None = None
+            cached_settings: dict[str, Any] | None = None
             while True:
                 snap = sync_manager.get_snapshot()
-                # Query SQLite every second while syncing, and every 5 seconds while idle
-                if cached_stats is None or snap["running"] or tick % 5 == 0:
+                if cached_stats is None or cached_settings is None or snap["running"] or tick % 5 == 0:
                     with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
                         cached_stats = storage.get_stats()
+                        cached_settings = _get_app_settings(storage)
                 payload = {
                     "archive": cached_stats,
                     "auth": _get_auth_status(resolved_settings),
                     "sync": snap,
-                    "settings": {"auto_sync_on_startup": _get_auto_sync_enabled()},
+                    "settings": cached_settings,
                 }
                 yield f"data: {json.dumps(payload)}\n\n"
                 tick += 1

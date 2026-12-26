@@ -28,12 +28,18 @@ const state = {
   placesHeatLayer: null,
   placesRoutesLayer: null,
   placesMarkersLayer: null,
+  placesNeedsFit: false,
+  placesResizeObserver: null,
   mapMode: "both",
   mapBasemap: "light",
   mapColorBy: "glow",
   placeResolveRunId: 0,
   tableCityResolveRunId: 0,
-  reqSeq: { overview: 0, monthly: 0, places: 0, activities: 0, records: 0, insights: 0 },
+  reqSeq: { overview: 0, monthly: 0, places: 0, activities: 0, photos: 0, records: 0, insights: 0 },
+  photosData: null,
+  photosItems: [],
+  photosSearch: "",
+  lightboxIndex: -1,
   recordsSport: "",
   recordsData: null,
   recordsExpandedDists: {},
@@ -48,12 +54,70 @@ const state = {
   detailTab: "laps",
   syncEventSource: null,
   wasSyncRunning: false,
+  syncRunning: false,
+  syncPhase: "idle",
+  syncMessage: "",
   charts: {},
   map: null,
   mapLayer: null,
+  settings: {
+    auto_sync_on_startup: true,
+    color_scheme: "auto",
+    unit_system: "metric",
+    photos_enabled: false,
+    insights_enabled: true,
+    default_sport: "All",
+    coach_language: "it",
+    system_theme: null,
+  },
+  settingsSavedTimer: null,
 };
 
-// ---------- Formatting Helpers ----------
+// ---------- Formatting & Unit Helpers ----------
+
+const KM_TO_MI = 0.6213711922;
+const M_TO_FT = 3.280839895;
+
+function isImperial() {
+  return state.settings.unit_system === "imperial";
+}
+
+function distUnit() {
+  return isImperial() ? "mi" : "km";
+}
+
+function elevUnit() {
+  return isImperial() ? "ft" : "m";
+}
+
+function speedUnit() {
+  return isImperial() ? "mph" : "km/h";
+}
+
+function convDist(km) {
+  if (km === null || km === undefined || Number.isNaN(km)) return km;
+  return isImperial() ? Number(km) * KM_TO_MI : Number(km);
+}
+
+function convElev(meters) {
+  if (meters === null || meters === undefined || Number.isNaN(meters)) return meters;
+  return isImperial() ? Number(meters) * M_TO_FT : Number(meters);
+}
+
+function convSpeedKmh(kmh) {
+  if (kmh === null || kmh === undefined || Number.isNaN(kmh)) return kmh;
+  return isImperial() ? Number(kmh) * KM_TO_MI : Number(kmh);
+}
+
+function fmtDist(km, decimals = 1) {
+  if (km === null || km === undefined || Number.isNaN(km)) return "—";
+  return `${fmtNumber(convDist(km), decimals)} ${distUnit()}`;
+}
+
+function fmtElev(meters, decimals = 0) {
+  if (meters === null || meters === undefined || Number.isNaN(meters)) return "—";
+  return `${fmtNumber(convElev(meters), decimals)} ${elevUnit()}`;
+}
 
 function fmtNumber(n, decimals = 0) {
   if (n === null || n === undefined || Number.isNaN(n)) return "—";
@@ -77,12 +141,14 @@ function fmtPaceOrSpeed(speedMps, sport) {
   if (!speedMps || speedMps <= 0.1) return "—";
   const isRunLike = ["Run", "TrailRun", "Walk", "Hike"].includes(sport);
   if (isRunLike) {
-    const totalSec = Math.round(1000 / speedMps);
+    const metersPerUnit = isImperial() ? 1609.344 : 1000;
+    const totalSec = Math.round(metersPerUnit / speedMps);
     const min = Math.floor(totalSec / 60);
     const sec = totalSec % 60;
-    return `${min}:${String(sec).padStart(2, "0")} /km`;
+    return `${min}:${String(sec).padStart(2, "0")} /${distUnit()}`;
   }
-  return `${(speedMps * 3.6).toFixed(1)} km/h`;
+  const speed = isImperial() ? speedMps * 2.236936292 : speedMps * 3.6;
+  return `${speed.toFixed(1)} ${speedUnit()}`;
 }
 
 function fmtBytes(bytes) {
@@ -190,21 +256,25 @@ function safeStorageSet(key, value) {
   }
 }
 
-function applyTheme(theme) {
-  document.documentElement.setAttribute("data-theme", theme);
-  safeStorageSet("peakpulse-theme", theme);
-  const icon = document.getElementById("theme-icon");
-  const label = document.getElementById("theme-label");
-  if (theme === "dark") {
-    icon.textContent = "☀";
-    label.textContent = "Light Mode";
-  } else {
-    icon.textContent = "☾";
-    label.textContent = "Dark Mode";
+function resolveEffectiveTheme(scheme) {
+  if (scheme === "dark") return "dark";
+  if (scheme === "light") return "light";
+  if (state.settings.system_theme === "dark" || state.settings.system_theme === "light") {
+    return state.settings.system_theme;
   }
+  if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+    return "dark";
+  }
+  return "light";
+}
+
+function applyTheme(scheme) {
+  const effective = resolveEffectiveTheme(scheme);
+  document.documentElement.setAttribute("data-theme", effective);
+  safeStorageSet("peakpulse-theme", scheme);
   // Keep Places basemap in sync with Light/Dark theme unless user chose satellite/topo
   if (state.mapBasemap === "light" || state.mapBasemap === "dark") {
-    const syncedBasemap = theme === "dark" ? "dark" : "light";
+    const syncedBasemap = effective === "dark" ? "dark" : "light";
     const sel = document.getElementById("map-basemap");
     if (sel) sel.value = syncedBasemap;
     setPlacesBasemap(syncedBasemap);
@@ -212,6 +282,195 @@ function applyTheme(theme) {
   if (state.overviewData) renderOverviewCharts(state.overviewData);
   if (state.monthlyData) renderMonthlyCharts(state.monthlyData);
   if (state.detailStreams) renderTelemetryChart(state.detailStreams, state.detailRecord);
+}
+
+function updateStaticUnitLabels() {
+  const distMeta = document.getElementById("kpi-distance-meta");
+  if (distMeta) distMeta.textContent = isImperial() ? "Miles logged" : "Kilometers logged";
+  const elevMeta = document.getElementById("kpi-elevation-meta");
+  if (elevMeta) elevMeta.textContent = isImperial() ? "Total vertical feet" : "Total vertical meters";
+  const monthlyHint = document.getElementById("overview-monthly-hint");
+  if (monthlyHint) monthlyHint.textContent = `Distance (${distUnit()}) & Elevation (${elevUnit()})`;
+}
+
+function applyPhotosVisibility() {
+  const enabled = state.settings.photos_enabled === true;
+  const navBtn = document.getElementById("nav-photos");
+  if (navBtn) navBtn.classList.toggle("hidden", !enabled);
+  if (!enabled && state.view === "photos") {
+    switchView("monthly");
+  }
+}
+
+function applyInsightsVisibility() {
+  const enabled = state.settings.insights_enabled !== false;
+  const navBtn = document.getElementById("nav-insights");
+  if (navBtn) navBtn.classList.toggle("hidden", !enabled);
+  if (!enabled && state.view === "insights") {
+    switchView("monthly");
+  }
+}
+
+function applyDefaultSport(defaultSport) {
+  const sp = defaultSport || "All";
+  state.sport = sp;
+  state.monthlySport = sp;
+  state.insightsSport = sp;
+  state.recordsSport = sp !== "All" ? sp : "";
+  state.page = 0;
+  state.loadedMapFilterKey = null;
+  state.insightsSelectedId = null;
+  state.recordsExpandedDists = {};
+
+  const filterSportEl = document.getElementById("filter-sport");
+  if (filterSportEl && Array.from(filterSportEl.options).some((o) => o.value === sp)) {
+    filterSportEl.value = sp;
+  }
+  const insightsSportEl = document.getElementById("insights-sport");
+  if (insightsSportEl && Array.from(insightsSportEl.options).some((o) => o.value === sp)) {
+    insightsSportEl.value = sp;
+  }
+  const recordsSportEl = document.getElementById("records-sport");
+  if (recordsSportEl && sp !== "All" && Array.from(recordsSportEl.options).some((o) => o.value === sp)) {
+    recordsSportEl.value = sp;
+  }
+}
+
+function populateSettingsSportDropdown(sports) {
+  const sel = document.getElementById("set-default-sport");
+  if (!sel) return;
+  const current = state.settings.default_sport || "All";
+  sel.innerHTML = `<option value="All">All Sports</option>`;
+  (sports || []).forEach((sp) => {
+    const opt = document.createElement("option");
+    opt.value = sp;
+    opt.textContent = sp;
+    sel.appendChild(opt);
+  });
+  if (current !== "All" && !(sports || []).includes(current)) {
+    const opt = document.createElement("option");
+    opt.value = current;
+    opt.textContent = current;
+    sel.appendChild(opt);
+  }
+  sel.value = current;
+}
+
+function renderSettingsControls() {
+  const s = state.settings;
+  document.querySelectorAll("#set-color-scheme .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.scheme === s.color_scheme);
+  });
+  document.querySelectorAll("#set-unit-system .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.unit === s.unit_system);
+  });
+  const autoChk = document.getElementById("set-auto-sync");
+  if (autoChk) autoChk.checked = Boolean(s.auto_sync_on_startup);
+  const phChk = document.getElementById("set-photos-enabled");
+  if (phChk) phChk.checked = s.photos_enabled === true;
+  const insChk = document.getElementById("set-insights-enabled");
+  if (insChk) insChk.checked = s.insights_enabled !== false;
+  const sportSel = document.getElementById("set-default-sport");
+  if (sportSel && Array.from(sportSel.options).some((o) => o.value === s.default_sport)) {
+    sportSel.value = s.default_sport;
+  }
+  const langEl = document.getElementById("insight-language");
+  if (langEl && (s.coach_language === "it" || s.coach_language === "en")) {
+    langEl.value = s.coach_language;
+  }
+}
+
+function flashSettingsSaved() {
+  const pill = document.getElementById("settings-saved-pill");
+  if (!pill) return;
+  pill.classList.remove("hidden");
+  clearTimeout(state.settingsSavedTimer);
+  state.settingsSavedTimer = setTimeout(() => {
+    pill.classList.add("hidden");
+  }, 1600);
+}
+
+function applyLoadedSettings(payload, { applySport = false } = {}) {
+  if (!payload) return;
+  if (typeof payload.auto_sync_on_startup === "boolean") {
+    state.settings.auto_sync_on_startup = payload.auto_sync_on_startup;
+  }
+  if (payload.color_scheme === "auto" || payload.color_scheme === "light" || payload.color_scheme === "dark") {
+    state.settings.color_scheme = payload.color_scheme;
+  }
+  if (payload.unit_system === "metric" || payload.unit_system === "imperial") {
+    state.settings.unit_system = payload.unit_system;
+  }
+  if (typeof payload.photos_enabled === "boolean") {
+    state.settings.photos_enabled = payload.photos_enabled;
+  }
+  if (typeof payload.insights_enabled === "boolean") {
+    state.settings.insights_enabled = payload.insights_enabled;
+  }
+  if (typeof payload.default_sport === "string" && payload.default_sport.trim()) {
+    state.settings.default_sport = payload.default_sport.trim();
+  }
+  if (payload.coach_language === "it" || payload.coach_language === "en") {
+    state.settings.coach_language = payload.coach_language;
+  }
+  if (payload.system_theme === "dark" || payload.system_theme === "light" || payload.system_theme === null) {
+    state.settings.system_theme = payload.system_theme;
+  }
+  if (Array.isArray(payload.available_sports)) {
+    state.allSports = payload.available_sports;
+    populateSettingsSportDropdown(payload.available_sports);
+  }
+  if (applySport) {
+    applyDefaultSport(state.settings.default_sport);
+  }
+  updateStaticUnitLabels();
+  applyTheme(state.settings.color_scheme);
+  applyPhotosVisibility();
+  applyInsightsVisibility();
+  renderSettingsControls();
+}
+
+async function loadSettingsView() {
+  const data = await apiGet("/api/settings");
+  applyLoadedSettings(data);
+}
+
+async function persistSettings(patch) {
+  const res = await apiPost("/api/settings", patch);
+  applyLoadedSettings(res);
+  flashSettingsSaved();
+  return res;
+}
+
+function rerenderActiveViewForUnits() {
+  updateStaticUnitLabels();
+  syncDistanceSliderUI();
+  if (state.overviewData) {
+    renderOverviewKpis(state.overviewData.kpis);
+    renderOverviewCharts(state.overviewData);
+  }
+  if (state.monthlyData) {
+    renderMonthlyKpis(state.monthlyData);
+    renderMonthlyCharts(state.monthlyData);
+    renderMonthlySessions(state.monthlyData.sessions || []);
+  }
+  if (state.mapData) {
+    document.getElementById("p-kpi-furthest").textContent = fmtDist(state.mapData.stats.furthest_from_home_km, 0);
+    renderPlacesList(state.mapData.places || []);
+    if (state.placesMap) renderPlacesLayers(state.mapData, false);
+  }
+  if (state.recordsData) {
+    renderRecordsCards(state.recordsData);
+    renderBestEffortsTable(state.recordsData);
+  }
+  if (state.insightsData && state.insightsData.context) {
+    renderInsightHorizons(state.insightsData.context);
+    renderSelectedInsight();
+  }
+  if (state.detailRecord) {
+    renderDetailTable();
+    if (state.detailStreams) renderTelemetryChart(state.detailStreams, state.detailRecord);
+  }
 }
 
 // ---------- ECharts Helpers ----------
@@ -279,12 +538,25 @@ const VIEW_META = {
   monthly: ["Monthly", "Current month progress vs previous month & last year"],
   places: ["Places & Heatmap", "Explore every route, hotspot, and region you have visited"],
   activities: ["Activities", "Browse all sessions, GPS routes, and per-second telemetry"],
+  photos: ["Photos", "Local gallery of your Strava activity photos"],
   records: ["Records & Personal Bests", "All-time and yearly PRs, best efforts, and top achievements by sport"],
   insights: ["AI Coach Insights", "Manual AI coaching feedback across 7-day, 30-day, and 365-day training windows"],
   sync: ["Sync & API Control Panel", "Incremental Strava sync, rate limits, and archive health"],
+  settings: ["Settings", "Appearance, units of measurement, default sport, and sync preferences"],
 };
 
 function switchView(viewName) {
+  if (viewName === "insights" && state.settings.insights_enabled === false) {
+    viewName = "monthly";
+  }
+  if (viewName === "photos" && state.settings.photos_enabled !== true) {
+    viewName = "monthly";
+  }
+  if (state.view === "photos" && viewName !== "photos") {
+    // Release decoded gallery image memory when leaving Photos tab
+    const galleryEl = document.getElementById("photos-gallery");
+    if (galleryEl) galleryEl.innerHTML = "";
+  }
   state.view = viewName;
   document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.view === viewName);
@@ -296,13 +568,14 @@ function switchView(viewName) {
   document.getElementById("page-title").textContent = title;
   document.getElementById("page-subtitle").textContent = subtitle;
 
+  const hideFilters = viewName === "sync" || viewName === "settings";
   const filters = document.getElementById("global-filters");
-  filters.style.visibility = viewName === "sync" ? "hidden" : "visible";
+  filters.style.visibility = hideFilters ? "hidden" : "visible";
   const isMonthly = viewName === "monthly";
   const isInsights = viewName === "insights";
   const isRecords = viewName === "records";
-  const showGlobalSport = !isMonthly && !isInsights && !isRecords && viewName !== "sync";
-  const showGlobalYear = !isMonthly && !isInsights && viewName !== "sync";
+  const showGlobalSport = !isMonthly && !isInsights && !isRecords && !hideFilters;
+  const showGlobalYear = !isMonthly && !isInsights && !hideFilters;
   document.getElementById("monthly-topbar-controls").style.display = isMonthly ? "flex" : "none";
   document.getElementById("insights-topbar-controls").style.display = isInsights ? "flex" : "none";
   document.getElementById("records-topbar-controls").style.display = isRecords ? "flex" : "none";
@@ -315,10 +588,12 @@ function switchView(viewName) {
     loadMonthly().catch(console.error);
   } else if (viewName === "places") {
     const currentKey = `${state.sport}|${state.year}`;
+    state.placesNeedsFit = true;
     if (state.mapData && state.loadedMapFilterKey === currentKey && state.placesMap) {
       requestAnimationFrame(() => {
-        state.placesMap.invalidateSize({ pan: false });
-        renderPlacesLayers(state.mapData, false);
+        if (state.view !== "places" || !state.placesMap) return;
+        state.placesMap.invalidateSize({ animate: false, pan: false });
+        fitAllPlaces(false);
       });
     } else {
       loadPlacesMap().catch(console.error);
@@ -326,16 +601,19 @@ function switchView(viewName) {
   } else if (viewName === "activities") {
     closeActivityDetail();
     loadActivities().catch(console.error);
+  } else if (viewName === "photos") {
+    loadPhotos().catch(console.error);
   } else if (viewName === "records") {
     loadRecords().catch(console.error);
   } else if (viewName === "insights") {
     loadInsights().catch(console.error);
   } else if (viewName === "sync") {
     loadStatus().catch(console.error);
+  } else if (viewName === "settings") {
+    loadSettingsView().catch(console.error);
   }
   setTimeout(() => {
     Object.values(state.charts).forEach((ch) => ch && ch.resize());
-    if (state.placesMap && viewName === "places") state.placesMap.invalidateSize();
   }, 60);
 }
 
@@ -374,6 +652,7 @@ function populateFilterDropdowns(filters) {
   if (filters.available_sports.length > 0) {
     state.allSports = filters.available_sports;
     populateSportDropdown(state.allSports);
+    populateSettingsSportDropdown(state.allSports);
   }
   const yearSel = document.getElementById("filter-year");
   if (yearSel.options.length <= 1 && filters.available_years.length > 0) {
@@ -387,10 +666,11 @@ function populateFilterDropdowns(filters) {
 }
 
 function renderOverviewKpis(kpis) {
+  updateStaticUnitLabels();
   document.getElementById("kpi-count").textContent = fmtNumber(kpis.total_activities);
-  document.getElementById("kpi-longest").textContent = `Longest: ${fmtNumber(kpis.longest_distance_km, 1)} km`;
-  document.getElementById("kpi-distance").textContent = `${fmtNumber(kpis.total_distance_km, 1)} km`;
-  document.getElementById("kpi-elevation").textContent = `${fmtNumber(kpis.total_elevation_m)} m`;
+  document.getElementById("kpi-longest").textContent = `Longest: ${fmtDist(kpis.longest_distance_km, 1)}`;
+  document.getElementById("kpi-distance").textContent = fmtDist(kpis.total_distance_km, 1);
+  document.getElementById("kpi-elevation").textContent = fmtElev(kpis.total_elevation_m);
   document.getElementById("kpi-time").textContent = `${fmtNumber(kpis.total_moving_hours, 1)} h`;
   document.getElementById("kpi-hr").textContent = kpis.avg_heartrate ? `${kpis.avg_heartrate} bpm` : "—";
 }
@@ -398,6 +678,8 @@ function renderOverviewKpis(kpis) {
 function renderOverviewCharts(data) {
   if (typeof window.echarts === "undefined") return;
   const c = getThemeColors();
+  const du = distUnit();
+  const eu = elevUnit();
 
   // 1. Monthly Volume
   const monthlyChart = getChart("chart-monthly");
@@ -414,14 +696,14 @@ function renderOverviewCharts(data) {
     yAxis: [
       {
         type: "value",
-        name: "km",
+        name: du,
         nameTextStyle: { color: c.muted },
         axisLabel: { color: c.muted },
         splitLine: { lineStyle: { color: c.grid, type: "dashed" } },
       },
       {
         type: "value",
-        name: "elev (m)",
+        name: `elev (${eu})`,
         nameTextStyle: { color: c.muted },
         axisLabel: { color: c.muted },
         splitLine: { show: false },
@@ -429,19 +711,19 @@ function renderOverviewCharts(data) {
     ],
     series: [
       {
-        name: "Distance (km)",
+        name: `Distance (${du})`,
         type: "bar",
-        data: data.monthly.map((m) => m.distance_km),
+        data: data.monthly.map((m) => Number(convDist(m.distance_km).toFixed(1))),
         itemStyle: { color: c.orange, borderRadius: [4, 4, 0, 0] },
       },
       {
-        name: "Elevation (m)",
+        name: `Elevation (${eu})`,
         type: "line",
         yAxisIndex: 1,
         smooth: true,
         symbol: "circle",
         symbolSize: 5,
-        data: data.monthly.map((m) => m.elevation_m),
+        data: data.monthly.map((m) => Math.round(convElev(m.elevation_m))),
         itemStyle: { color: c.cyan },
         lineStyle: { width: 2.2, color: c.cyan },
       },
@@ -455,7 +737,7 @@ function renderOverviewCharts(data) {
       formatter: (params) => {
         const p = params[0];
         const row = data.yearly[p.dataIndex];
-        return `<strong>${row.year}</strong><br/>Distance: ${fmtNumber(row.distance_km, 1)} km<br/>Activities: ${row.count}<br/>Elevation: ${fmtNumber(row.elevation_m)} m`;
+        return `<strong>${row.year}</strong><br/>Distance: ${fmtDist(row.distance_km, 1)}<br/>Activities: ${row.count}<br/>Elevation: ${fmtElev(row.elevation_m)}`;
       },
     }),
     grid: { left: 52, right: 20, top: 24, bottom: 28 },
@@ -467,17 +749,17 @@ function renderOverviewCharts(data) {
     },
     yAxis: {
       type: "value",
-      name: "km",
+      name: du,
       nameTextStyle: { color: c.muted },
       axisLabel: { color: c.muted },
       splitLine: { lineStyle: { color: c.grid, type: "dashed" } },
     },
     series: [
       {
-        name: "Distance (km)",
+        name: `Distance (${du})`,
         type: "bar",
         barMaxWidth: 42,
-        data: data.yearly.map((y) => y.distance_km),
+        data: data.yearly.map((y) => Number(convDist(y.distance_km).toFixed(1))),
         itemStyle: { color: c.orange, borderRadius: [6, 6, 0, 0] },
       },
     ],
@@ -486,8 +768,8 @@ function renderOverviewCharts(data) {
   // 3. Calendar Heatmap
   const hmYear = data.filters.heatmap_year;
   document.getElementById("heatmap-year-label").textContent = `Daily distance (${hmYear})`;
-  const hmData = data.heatmap.map((d) => [d.date, d.distance_km]);
-  const maxKm = Math.max(10, ...data.heatmap.map((d) => d.distance_km));
+  const hmData = data.heatmap.map((d) => [d.date, Number(convDist(d.distance_km).toFixed(1))]);
+  const maxDist = Math.max(isImperial() ? 6 : 10, ...hmData.map((d) => d[1]));
   const heatmapChart = getChart("chart-heatmap");
   heatmapChart.setOption({
     tooltip: {
@@ -495,11 +777,11 @@ function renderOverviewCharts(data) {
       borderColor: c.grid,
       borderWidth: 1,
       textStyle: { color: c.text, fontSize: 12.5 },
-      formatter: (p) => `${p.value[0]}<br/><strong>${p.value[1]} km</strong>`,
+      formatter: (p) => `${p.value[0]}<br/><strong>${p.value[1]} ${du}</strong>`,
     },
     visualMap: {
       min: 0,
-      max: Math.ceil(maxKm),
+      max: Math.ceil(maxDist),
       show: false,
       inRange: {
         color: [c.heatmapEmpty, "#fed7aa", "#fb923c", "#fc4c02", "#b91c1c"],
@@ -683,23 +965,23 @@ function renderMonthlyKpis(data) {
   const refLabel = fmtMonthLabel(useYoy ? data.yoy_month : data.prev_month, true);
 
   document.getElementById("m-kpi-count").textContent = fmtNumber(data.kpis.count);
-  document.getElementById("m-kpi-distance").textContent = `${fmtNumber(data.kpis.distance_km, 1)} km`;
-  document.getElementById("m-kpi-elevation").textContent = `${fmtNumber(data.kpis.elevation_m)} m`;
+  document.getElementById("m-kpi-distance").textContent = fmtDist(data.kpis.distance_km, 1);
+  document.getElementById("m-kpi-elevation").textContent = fmtElev(data.kpis.elevation_m);
   document.getElementById("m-kpi-time").textContent = `${fmtNumber(data.kpis.moving_hours, 1)} h`;
   document.getElementById("m-kpi-hr").textContent = data.kpis.avg_hr ? `${data.kpis.avg_hr} bpm` : "—";
 
   if (!showCompare) {
     document.getElementById("m-kpi-count-delta").textContent = "Sessions logged";
-    document.getElementById("m-kpi-distance-delta").textContent = "Kilometers logged";
-    document.getElementById("m-kpi-elevation-delta").textContent = "Vertical meters";
+    document.getElementById("m-kpi-distance-delta").textContent = isImperial() ? "Miles logged" : "Kilometers logged";
+    document.getElementById("m-kpi-elevation-delta").textContent = isImperial() ? "Vertical feet" : "Vertical meters";
     document.getElementById("m-kpi-time-delta").textContent = "Active hours";
     document.getElementById("m-kpi-hr-delta").textContent = "Beats per minute";
     return;
   }
 
   document.getElementById("m-kpi-count-delta").innerHTML = fmtDelta(data.kpis.count, refKpis.count, "", 0, refLabel);
-  document.getElementById("m-kpi-distance-delta").innerHTML = fmtDelta(data.kpis.distance_km, refKpis.distance_km, " km", 1, refLabel);
-  document.getElementById("m-kpi-elevation-delta").innerHTML = fmtDelta(data.kpis.elevation_m, refKpis.elevation_m, " m", 0, refLabel);
+  document.getElementById("m-kpi-distance-delta").innerHTML = fmtDelta(convDist(data.kpis.distance_km), convDist(refKpis.distance_km), ` ${distUnit()}`, 1, refLabel);
+  document.getElementById("m-kpi-elevation-delta").innerHTML = fmtDelta(convElev(data.kpis.elevation_m), convElev(refKpis.elevation_m), ` ${elevUnit()}`, 0, refLabel);
   document.getElementById("m-kpi-time-delta").innerHTML = fmtDelta(data.kpis.moving_hours, refKpis.moving_hours, " h", 1, refLabel);
   document.getElementById("m-kpi-hr-delta").textContent = refKpis.avg_hr
     ? `${refLabel}: ${refKpis.avg_hr} bpm`
@@ -812,7 +1094,7 @@ function renderMonthlyCharts(data) {
       type: "line",
       smooth: true,
       showSymbol: false,
-      data: data.daily.map((d) => (isCurrentMonth && d.day > todayDay ? null : d.cum_distance_km)),
+      data: data.daily.map((d) => (isCurrentMonth && d.day > todayDay ? null : Number(convDist(d.cum_distance_km).toFixed(1)))),
       lineStyle: { color: c.orange, width: 2.8 },
       itemStyle: { color: c.orange },
       areaStyle: { color: "rgba(252, 76, 2, 0.10)" },
@@ -824,7 +1106,7 @@ function renderMonthlyCharts(data) {
       type: "line",
       smooth: true,
       showSymbol: false,
-      data: data.daily.map((d) => d.prev_cum_distance_km),
+      data: data.daily.map((d) => Number(convDist(d.prev_cum_distance_km).toFixed(1))),
       lineStyle: { color: c.cyan, width: 2, type: "dashed" },
       itemStyle: { color: c.cyan },
     });
@@ -835,11 +1117,15 @@ function renderMonthlyCharts(data) {
       type: "line",
       smooth: true,
       showSymbol: false,
-      data: data.daily.map((d) => d.yoy_cum_distance_km),
+      data: data.daily.map((d) => Number(convDist(d.yoy_cum_distance_km).toFixed(1))),
       lineStyle: { color: c.slate, width: 1.6, type: "dotted" },
       itemStyle: { color: c.slate },
     });
   }
+
+  const du = distUnit();
+  const eu = elevUnit();
+  const su = speedUnit();
 
   const cumChart = getChart("chart-m-cumulative");
   cumChart.clear();
@@ -855,7 +1141,7 @@ function renderMonthlyCharts(data) {
     },
     yAxis: {
       type: "value",
-      name: "km",
+      name: du,
       nameTextStyle: { color: c.muted },
       axisLabel: { color: c.muted },
       splitLine: { lineStyle: { color: c.grid, type: "dashed" } },
@@ -878,14 +1164,14 @@ function renderMonthlyCharts(data) {
     yAxis: [
       {
         type: "value",
-        name: "km",
+        name: du,
         nameTextStyle: { color: c.muted },
         axisLabel: { color: c.muted },
         splitLine: { lineStyle: { color: c.grid, type: "dashed" } },
       },
       {
         type: "value",
-        name: "elev (m)",
+        name: `elev (${eu})`,
         nameTextStyle: { color: c.muted },
         axisLabel: { color: c.muted },
         splitLine: { show: false },
@@ -893,18 +1179,18 @@ function renderMonthlyCharts(data) {
     ],
     series: [
       {
-        name: "Distance (km)",
+        name: `Distance (${du})`,
         type: "bar",
-        data: data.daily.map((d) => d.distance_km),
+        data: data.daily.map((d) => Number(convDist(d.distance_km).toFixed(1))),
         itemStyle: { color: c.orange, borderRadius: [3, 3, 0, 0] },
       },
       {
-        name: "Elevation (m)",
+        name: `Elevation (${eu})`,
         type: "line",
         yAxisIndex: 1,
         smooth: true,
         symbolSize: 4,
-        data: data.daily.map((d) => d.elevation_m),
+        data: data.daily.map((d) => Math.round(convElev(d.elevation_m))),
         itemStyle: { color: c.cyan },
         lineStyle: { color: c.cyan, width: 2 },
       },
@@ -930,7 +1216,7 @@ function renderMonthlyCharts(data) {
     yAxis: [
       {
         type: "value",
-        name: "km/h",
+        name: su,
         nameTextStyle: { color: c.muted },
         axisLabel: { color: c.muted },
         splitLine: { lineStyle: { color: c.grid, type: "dashed" } },
@@ -945,11 +1231,11 @@ function renderMonthlyCharts(data) {
     ],
     series: [
       {
-        name: "Avg Speed (km/h)",
+        name: `Avg Speed (${su})`,
         type: "line",
         smooth: true,
         symbolSize: 6,
-        data: chronological.map((s) => s.speed_kmh),
+        data: chronological.map((s) => (s.speed_kmh != null ? Number(convSpeedKmh(s.speed_kmh).toFixed(2)) : null)),
         itemStyle: { color: c.orange },
         lineStyle: { color: c.orange, width: 2 },
       },
@@ -994,10 +1280,10 @@ function renderMonthlySessions(sessions) {
       <td><strong>${escapeHtml(act.name || "Untitled")}</strong></td>
       <td class="muted" data-city-cell="${cellKey}" title="${escapeHtml(act.start_place || "")}">${cityCell}</td>
       <td><span class="badge badge-sport">${escapeHtml(act.sport)}</span></td>
-      <td class="num">${fmtNumber(act.distance_km, 2)} km</td>
+      <td class="num">${fmtDist(act.distance_km, 2)}</td>
       <td class="num">${fmtDuration(act.moving_time)}</td>
       <td class="num">${fmtPaceOrSpeed(act.average_speed, act.sport)}</td>
-      <td class="num">${fmtNumber(act.elevation_m)} m</td>
+      <td class="num">${fmtElev(act.elevation_m)}</td>
       <td class="num">${act.average_heartrate ? `${act.average_heartrate} bpm` : "—"}</td>
       <td><div class="badge-group">${badges.join("")}</div></td>
     `;
@@ -1140,14 +1426,28 @@ function updateMapColorLegend(data) {
 
 function ensurePlacesMap() {
   if (typeof window.L === "undefined") return null;
+  const mapEl = document.getElementById("places-map");
+  if (!mapEl) return null;
   if (!state.placesMap) {
     state.placesCanvasRenderer = L.canvas({ padding: 0.35 });
-    state.placesMap = L.map("places-map", {
+    state.placesMap = L.map(mapEl, {
       zoomControl: true,
       preferCanvas: true,
       renderer: state.placesCanvasRenderer,
     }).setView([45.4642, 9.19], 10);
     setPlacesBasemap(state.mapBasemap);
+
+    if (typeof ResizeObserver !== "undefined" && !state.placesResizeObserver) {
+      state.placesResizeObserver = new ResizeObserver(() => {
+        if (state.view !== "places" || !state.placesMap) return;
+        if (mapEl.clientWidth <= 0 || mapEl.clientHeight <= 0) return;
+        state.placesMap.invalidateSize({ animate: false, pan: false });
+        if (state.placesNeedsFit && state.mapData) {
+          fitAllPlaces(false);
+        }
+      });
+      state.placesResizeObserver.observe(mapEl);
+    }
   }
   return state.placesMap;
 }
@@ -1184,7 +1484,7 @@ async function loadPlacesMap() {
 
   document.getElementById("p-kpi-tracks").textContent = fmtNumber(data.stats.gps_activities);
   document.getElementById("p-kpi-places").textContent = fmtNumber(data.stats.places_count);
-  document.getElementById("p-kpi-furthest").textContent = `${fmtNumber(data.stats.furthest_from_home_km, 0)} km`;
+  document.getElementById("p-kpi-furthest").textContent = fmtDist(data.stats.furthest_from_home_km, 0);
   document.getElementById("p-kpi-cells").textContent = fmtNumber(data.stats.heat_cells);
 
   renderPlacesList(data.places || []);
@@ -1287,7 +1587,7 @@ function renderPlacesLayers(data, autoFocus = false) {
           .setLatLng(ev.latlng)
           .setContent(
             `<strong>${escapeHtml(rt.name)}</strong><br/>` +
-            `${escapeHtml(rt.sport)}${cityPart} • ${rt.date} • ${fmtNumber(rt.distance_km, 1)} km<br/>` +
+            `${escapeHtml(rt.sport)}${cityPart} • ${rt.date} • ${fmtDist(rt.distance_km, 1)}<br/>` +
             `<a href="#" data-open-activity="${rt.id}" style="color:#fc4c02;font-weight:600;">Open Telemetry &rarr;</a>`
           )
           .openOn(map);
@@ -1313,7 +1613,7 @@ function renderPlacesLayers(data, autoFocus = false) {
         fillOpacity: 0.88,
       });
       marker.bindTooltip(
-        `<strong>#${pl.rank} ${escapeHtml(label)}</strong><br/>${pl.count} activities • ${fmtNumber(pl.distance_km, 0)} km`,
+        `<strong>#${pl.rank} ${escapeHtml(label)}</strong><br/>${pl.count} activities • ${fmtDist(pl.distance_km, 0)}`,
         { direction: "top" }
       );
       marker.on("click", () => map.flyTo([pl.lat, pl.lng], 13, { duration: 0.8 }));
@@ -1325,16 +1625,23 @@ function renderPlacesLayers(data, autoFocus = false) {
   }
 
   if (autoFocus) {
-    fitAllPlaces(false);
+    state.placesNeedsFit = true;
+    requestAnimationFrame(() => {
+      if (state.view !== "places") return;
+      fitAllPlaces(false);
+    });
   }
-  setTimeout(() => {
-    map.invalidateSize();
-    if (autoFocus) fitAllPlaces(false);
-  }, 90);
 }
 
 function fitAllPlaces(animate = true) {
   if (!state.placesMap || !state.mapData) return;
+  const mapEl = document.getElementById("places-map");
+  if (!mapEl || state.view !== "places" || mapEl.clientWidth <= 0 || mapEl.clientHeight <= 0) {
+    state.placesNeedsFit = true;
+    return;
+  }
+  state.placesMap.invalidateSize({ animate: false, pan: false });
+
   const pts = [];
   if (state.mapData.routes && state.mapData.routes.length) {
     state.mapData.routes.forEach((rt) => {
@@ -1347,14 +1654,15 @@ function fitAllPlaces(animate = true) {
   } else if (state.mapData.places && state.mapData.places.length) {
     state.mapData.places.forEach((p) => pts.push([p.lat, p.lng]));
   }
+  state.placesNeedsFit = false;
   if (!pts.length) return;
   if (pts.length === 1) {
     if (animate) state.placesMap.flyTo(pts[0], 13, { duration: 0.7 });
-    else state.placesMap.setView(pts[0], 13);
+    else state.placesMap.setView(pts[0], 13, { animate: false });
   } else {
     const bounds = L.latLngBounds(pts);
     if (animate) state.placesMap.flyToBounds(bounds, { padding: [36, 36], duration: 0.8 });
-    else state.placesMap.fitBounds(bounds, { padding: [36, 36] });
+    else state.placesMap.fitBounds(bounds, { padding: [36, 36], animate: false });
   }
 }
 
@@ -1379,7 +1687,7 @@ function renderPlacesList(places) {
     const el = document.createElement("div");
     el.className = "place-item";
     el.dataset.placeRank = String(pl.rank);
-    const distTag = pl.rank === 1 ? "Home base" : `${fmtNumber(pl.distance_from_home_km, 0)} km away`;
+    const distTag = pl.rank === 1 ? "Home base" : `${fmtDist(pl.distance_from_home_km, 0)} away`;
     const displayLabel = pl.place_name || `${pl.lat.toFixed(2)}°N, ${pl.lng.toFixed(2)}°E`;
     el.innerHTML = `
       <div class="place-item-top">
@@ -1387,7 +1695,7 @@ function renderPlacesList(places) {
         <span class="badge badge-sport">${pl.count}</span>
       </div>
       <div class="place-item-meta">
-        <span>${fmtNumber(pl.distance_km, 0)} km • ${escapeHtml(pl.top_sport)}</span>
+        <span>${fmtDist(pl.distance_km, 0)} • ${escapeHtml(pl.top_sport)}</span>
         <span>${distTag}</span>
       </div>
       <div class="place-item-meta" style="margin-top:2px;">
@@ -1423,7 +1731,7 @@ async function resolveMissingPlaceNames(places) {
         const marker = state.placeMarkersByRank[pl.rank];
         if (marker) {
           marker.setTooltipContent(
-            `<strong>#${pl.rank} ${escapeHtml(res.label)}</strong><br/>${pl.count} activities • ${fmtNumber(pl.distance_km, 0)} km`
+            `<strong>#${pl.rank} ${escapeHtml(res.label)}</strong><br/>${pl.count} activities • ${fmtDist(pl.distance_km, 0)}`
           );
         }
       }
@@ -1465,8 +1773,8 @@ function syncDistanceSliderUI() {
   fillEl.style.left = `${leftPct}%`;
   fillEl.style.width = `${Math.max(0, rightPct - leftPct)}%`;
 
-  minLbl.textContent = `${curMin} km`;
-  maxLbl.textContent = `${curMax} km`;
+  minLbl.textContent = `${Math.round(convDist(curMin))} ${distUnit()}`;
+  maxLbl.textContent = `${Math.round(convDist(curMax))} ${distUnit()}`;
   const isFiltered = curMin > 0 || curMax < upper;
   resetBtn.classList.toggle("hidden", !isFiltered);
 }
@@ -1528,10 +1836,10 @@ async function loadActivities() {
         <td><strong>${escapeHtml(act.name || "Untitled")}</strong>${raceTag}</td>
         <td class="muted" data-city-cell="${cellKey}" title="${escapeHtml(act.start_place || "")}">${cityCell}</td>
         <td><span class="badge badge-sport">${escapeHtml(act.sport)}</span></td>
-        <td class="num">${fmtNumber(act.distance_km, 2)} km</td>
+        <td class="num">${fmtDist(act.distance_km, 2)}</td>
         <td class="num">${fmtDuration(act.moving_time)}</td>
         <td class="num">${fmtPaceOrSpeed(act.average_speed, act.sport)}</td>
-        <td class="num">${fmtNumber(act.elevation_m)} m</td>
+        <td class="num">${fmtElev(act.elevation_m)}</td>
         <td class="num">${act.average_heartrate ? `${act.average_heartrate} bpm` : "—"}</td>
         <td><div class="badge-group">${badges.join("")}</div></td>
       `;
@@ -1557,9 +1865,13 @@ function updateActivitiesSortHeaders() {
 }
 
 function escapeHtml(text) {
-  const div = document.createElement("div");
-  div.textContent = text;
-  return div.innerHTML;
+  if (text === null || text === undefined) return "";
+  return String(text)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 async function openActivityDetail(activityId) {
@@ -1588,10 +1900,10 @@ async function openActivityDetail(activityId) {
   }
 
   const kpis = [
-    ["Distance", `${fmtNumber((record.distance || 0) / 1000, 2)} km`],
+    ["Distance", fmtDist((record.distance || 0) / 1000, 2)],
     ["Moving Time", fmtDuration(record.moving_time)],
     ["Pace / Speed", fmtPaceOrSpeed(record.average_speed, record.sport)],
-    ["Elevation", `${fmtNumber(record.total_elevation_gain || 0)} m`],
+    ["Elevation", fmtElev(record.total_elevation_gain || 0)],
     ["Avg / Max HR", record.average_heartrate ? `${Math.round(record.average_heartrate)} / ${Math.round(record.max_heartrate || 0)} bpm` : "—"],
     ["Calories / Gear", record.calories ? `${Math.round(record.calories)} kcal` : (record.gear_name || "—")],
   ];
@@ -1675,8 +1987,11 @@ function renderTelemetryChart(streams, record) {
   }
 
   hint.textContent = `${fmtNumber(streams.total_points)} per-second points (${fmtNumber(streams.sampled_points)} plotted)`;
+  const du = distUnit();
+  const eu = elevUnit();
+  const su = speedUnit();
   const xLabels = streams.distance.some((v) => v !== null)
-    ? streams.distance.map((d) => (d !== null ? `${d.toFixed(2)} km` : ""))
+    ? streams.distance.map((d) => (d !== null ? `${convDist(d).toFixed(2)} ${du}` : ""))
     : streams.time.map((t) => fmtDuration(t));
 
   const series = [];
@@ -1693,23 +2008,23 @@ function renderTelemetryChart(streams, record) {
   }
   if (streams.velocity_smooth.some((v) => v !== null)) {
     series.push({
-      name: "Speed (km/h)",
+      name: `Speed (${su})`,
       type: "line",
       yAxisIndex: 1,
       showSymbol: false,
       smooth: true,
-      data: streams.velocity_smooth.map((v) => (v !== null ? Number((v * 3.6).toFixed(2)) : null)),
+      data: streams.velocity_smooth.map((v) => (v !== null ? Number(convSpeedKmh(v * 3.6).toFixed(2)) : null)),
       lineStyle: { color: c.orange, width: 2 },
       itemStyle: { color: c.orange },
     });
   }
   if (streams.altitude.some((v) => v !== null)) {
     series.push({
-      name: "Altitude (m)",
+      name: `Altitude (${eu})`,
       type: "line",
       yAxisIndex: 1,
       showSymbol: false,
-      data: streams.altitude,
+      data: streams.altitude.map((a) => (a !== null ? Math.round(convElev(a)) : null)),
       lineStyle: { color: c.slate, width: 1.4, type: "dashed" },
       areaStyle: { color: "rgba(100,116,139,0.08)" },
       itemStyle: { color: c.slate },
@@ -1738,7 +2053,7 @@ function renderTelemetryChart(streams, record) {
       },
       {
         type: "value",
-        name: "km/h / m",
+        name: `${su} / ${eu}`,
         nameTextStyle: { color: c.muted },
         axisLabel: { color: c.muted },
         splitLine: { show: false },
@@ -1767,11 +2082,11 @@ function renderDetailTable() {
         (lap) => `<tr>
           <td>${lap.lap_index}</td>
           <td>${escapeHtml(lap.name || `Lap ${lap.lap_index}`)}</td>
-          <td class="num">${fmtNumber((lap.distance || 0) / 1000, 2)} km</td>
+          <td class="num">${fmtDist((lap.distance || 0) / 1000, 2)}</td>
           <td class="num">${fmtDuration(lap.moving_time)}</td>
           <td class="num">${fmtPaceOrSpeed(lap.average_speed, rec.sport)}</td>
           <td class="num">${lap.average_heartrate ? `${Math.round(lap.average_heartrate)} bpm` : "—"}</td>
-          <td class="num">${fmtNumber(lap.total_elevation_gain || 0)} m</td>
+          <td class="num">${fmtElev(lap.total_elevation_gain || 0)}</td>
         </tr>`
       )
       .join("");
@@ -1785,10 +2100,10 @@ function renderDetailTable() {
       .map(
         (sp) => `<tr>
           <td>${sp.split}</td>
-          <td class="num">${fmtNumber((sp.distance || 0) / 1000, 2)} km</td>
+          <td class="num">${fmtDist((sp.distance || 0) / 1000, 2)}</td>
           <td class="num">${fmtDuration(sp.moving_time)}</td>
           <td class="num">${fmtPaceOrSpeed(sp.average_speed, rec.sport)}</td>
-          <td class="num">${sp.elevation_difference !== null ? `${sp.elevation_difference > 0 ? "+" : ""}${Math.round(sp.elevation_difference)} m` : "—"}</td>
+          <td class="num">${sp.elevation_difference !== null ? `${sp.elevation_difference > 0 ? "+" : ""}${Math.round(convElev(sp.elevation_difference))} ${elevUnit()}` : "—"}</td>
           <td class="num">${sp.average_heartrate ? `${Math.round(sp.average_heartrate)} bpm` : "—"}</td>
         </tr>`
       )
@@ -1817,9 +2132,7 @@ function renderStatus(data) {
   const { archive, auth, sync } = data;
   const rl = sync.rate_limit || { short_usage: 0, short_limit: 100, daily_usage: 0, daily_limit: 1000 };
 
-  // Sidebar mini quota & status dot
-  document.getElementById("mini-15m").textContent = `${rl.short_usage}/${rl.short_limit}`;
-  document.getElementById("mini-daily").textContent = `${rl.daily_usage}/${rl.daily_limit}`;
+  // Sidebar sync status dot
   const dot = document.getElementById("nav-sync-dot");
   dot.className = "status-dot " + (sync.running ? "running" : sync.phase === "error" ? "err" : sync.phase === "rate_limited" ? "warn" : "ok");
 
@@ -1887,15 +2200,28 @@ function renderStatus(data) {
 
   document.getElementById("archive-points").textContent = fmtNumber(archive.total_stream_points);
   document.getElementById("archive-laps-gear").textContent = `${fmtNumber(archive.laps_count)} / ${fmtNumber(archive.gear_count)}`;
-  document.getElementById("archive-sizes").textContent = `${fmtBytes(archive.db_bytes)} / ${fmtBytes(archive.parquet_bytes)}`;
-  document.getElementById("archive-total-size").textContent = `Total: ${fmtBytes((archive.db_bytes || 0) + (archive.parquet_bytes || 0))}`;
+  const photosBytes = archive.photos_bytes || 0;
+  document.getElementById("archive-sizes").textContent = photosBytes > 0
+    ? `${fmtBytes(archive.db_bytes)} / ${fmtBytes(archive.parquet_bytes)} / ${fmtBytes(photosBytes)}`
+    : `${fmtBytes(archive.db_bytes)} / ${fmtBytes(archive.parquet_bytes)}`;
+  document.getElementById("archive-total-size").textContent = `Total: ${fmtBytes((archive.db_bytes || 0) + (archive.parquet_bytes || 0) + photosBytes)}`;
   document.getElementById("archive-range").textContent = archive.oldest_activity
     ? `${fmtDateShort(archive.oldest_activity)} → ${fmtDateShort(archive.newest_activity)}`
     : "—";
 
-  if (data.settings && typeof data.settings.auto_sync_on_startup === "boolean") {
-    const autoChk = document.getElementById("opt-auto-sync");
-    if (autoChk) autoChk.checked = data.settings.auto_sync_on_startup;
+  if (data.settings) {
+    if (typeof data.settings.auto_sync_on_startup === "boolean") {
+      state.settings.auto_sync_on_startup = data.settings.auto_sync_on_startup;
+      const autoChk = document.getElementById("set-auto-sync");
+      if (autoChk) autoChk.checked = data.settings.auto_sync_on_startup;
+    }
+  }
+
+  state.syncRunning = Boolean(sync.running);
+  state.syncPhase = sync.phase || "idle";
+  state.syncMessage = sync.message || "";
+  if (state.view === "photos") {
+    updatePhotosSyncBanner();
   }
 
   // Auto-refresh active dashboard view when a background sync finishes
@@ -1905,6 +2231,7 @@ function renderStatus(data) {
     else if (state.view === "overview") loadOverview().catch(console.error);
     else if (state.view === "places") loadPlacesMap().catch(console.error);
     else if (state.view === "activities") loadActivities().catch(console.error);
+    else if (state.view === "photos") loadPhotos().catch(console.error);
     else if (state.view === "records") loadRecords().catch(console.error);
     else if (state.view === "insights") loadInsights().catch(console.error);
   }
@@ -1943,6 +2270,287 @@ async function triggerSync(mode, limit = null) {
   } catch (err) {
     alert(err.message);
   }
+}
+
+// ---------- Photos Gallery ----------
+
+function fmtPhotoDayHeader(dayKey) {
+  if (!dayKey || dayKey === "unknown") return "Unknown date";
+  const parts = dayKey.split("-").map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return dayKey;
+  const dt = new Date(parts[0], parts[1] - 1, parts[2]);
+  const currentYear = new Date().getFullYear();
+  const opts = parts[0] === currentYear
+    ? { weekday: "short", month: "short", day: "numeric" }
+    : { weekday: "short", month: "short", day: "numeric", year: "numeric" };
+  return dt.toLocaleDateString("en-US", opts);
+}
+
+function cityOnly(label) {
+  if (!label) return "";
+  return String(label).split(",")[0].trim();
+}
+
+async function loadPhotos() {
+  const seq = ++state.reqSeq.photos;
+  const params = new URLSearchParams();
+  if (state.sport && state.sport !== "All") params.set("sport", state.sport);
+  if (state.year) params.set("year", state.year);
+
+  const data = await apiGet(`/api/photos?${params.toString()}`);
+  if (seq !== state.reqSeq.photos) return;
+  state.photosData = data;
+  state.photosItems = data.items || [];
+  renderPhotosGallery(data);
+  resolveMissingPhotoCities(state.photosItems, seq).catch(console.error);
+}
+
+function updatePhotosSyncBanner() {
+  const data = state.photosData;
+  const items = data ? (data.items || []) : [];
+  const pending = data ? (data.pending_activities || 0) : 0;
+  const banner = document.getElementById("photos-pending-banner");
+  const bannerText = document.getElementById("photos-pending-text");
+  const syncDot = document.getElementById("photos-sync-dot");
+  const bannerBtn = document.getElementById("btn-photos-sync-now");
+  const emptyBtn = document.getElementById("btn-photos-empty-sync");
+  const emptyDesc = document.getElementById("photos-empty-desc");
+  if (!banner || !bannerText || !bannerBtn) return;
+
+  if (state.syncRunning && (pending > 0 || state.syncPhase === "photos" || !items.length)) {
+    banner.classList.remove("hidden");
+    banner.classList.add("syncing");
+    if (syncDot) syncDot.classList.remove("hidden");
+    bannerText.textContent = state.syncPhase === "photos" && state.syncMessage
+      ? `Sync in progress — ${state.syncMessage}`
+      : "Sync in progress — downloading Strava data & photos...";
+    bannerBtn.textContent = "Sync in progress";
+    bannerBtn.disabled = true;
+    bannerBtn.classList.remove("btn-primary");
+    bannerBtn.classList.add("btn-secondary");
+    if (emptyBtn) {
+      emptyBtn.textContent = "Sync in progress...";
+      emptyBtn.disabled = true;
+    }
+    if (emptyDesc && !items.length) {
+      emptyDesc.textContent = "Sync is currently running in the background. Downloaded photos will appear here as soon as it finishes.";
+    }
+    return;
+  }
+
+  banner.classList.remove("syncing");
+  if (syncDot) syncDot.classList.add("hidden");
+  bannerBtn.textContent = "Sync Now";
+  bannerBtn.disabled = false;
+  bannerBtn.classList.add("btn-primary");
+  bannerBtn.classList.remove("btn-secondary");
+  if (emptyBtn) {
+    emptyBtn.textContent = "Sync Now";
+    emptyBtn.disabled = false;
+  }
+
+  if (pending > 0 && items.length > 0) {
+    bannerText.textContent = `${pending} ${pending === 1 ? "activity has" : "activities have"} photos ready to download.`;
+    banner.classList.remove("hidden");
+  } else {
+    banner.classList.add("hidden");
+  }
+}
+
+function photoGroupKey(item) {
+  const dayKey = item.day_key || "unknown";
+  const city = cityOnly(item.city);
+  if (city) return `${dayKey}|city:${city.toLowerCase()}`;
+  if (item.lat !== null && item.lng !== null && item.lat !== undefined && item.lng !== undefined) {
+    return `${dayKey}|cell:${Number(item.lat).toFixed(2)},${Number(item.lng).toFixed(2)}`;
+  }
+  return `${dayKey}|none`;
+}
+
+function renderPhotosGallery(data) {
+  const allItems = data.items || [];
+  const pending = data.pending_activities || 0;
+  const query = (state.photosSearch || "").trim().toLowerCase();
+  const items = query
+    ? allItems.filter((item) => {
+        const haystack = [cityOnly(item.city), item.activity_name, item.caption]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        return haystack.includes(query);
+      })
+    : allItems;
+  state.photosItems = items;
+
+  const galleryEl = document.getElementById("photos-gallery");
+  const emptyEl = document.getElementById("photos-empty");
+  const toolbarEl = document.getElementById("photos-toolbar");
+  const summaryCount = document.getElementById("photos-summary-count");
+  const emptyTitle = emptyEl ? emptyEl.querySelector("h3") : null;
+  const emptyBtn = document.getElementById("btn-photos-empty-sync");
+
+  updatePhotosSyncBanner();
+
+  if (!allItems.length) {
+    galleryEl.innerHTML = "";
+    if (toolbarEl) toolbarEl.classList.add("hidden");
+    if (emptyTitle) emptyTitle.textContent = "No photos saved locally yet";
+    if (emptyBtn) emptyBtn.classList.remove("hidden");
+    const emptyDesc = document.getElementById("photos-empty-desc");
+    if (state.syncRunning) {
+      emptyDesc.textContent = "Sync is currently running in the background. Downloaded photos will appear here as soon as it finishes.";
+    } else if (pending > 0) {
+      emptyDesc.textContent = `${pending} ${pending === 1 ? "activity in your archive has" : "activities in your archive have"} Strava photos ready to download. Run a sync to save them locally.`;
+    } else {
+      emptyDesc.textContent = "Run a Strava sync to download photos attached to your activities and view them offline here.";
+    }
+    emptyEl.classList.remove("hidden");
+    return;
+  }
+
+  if (toolbarEl) toolbarEl.classList.remove("hidden");
+  summaryCount.textContent = query
+    ? `${fmtNumber(items.length)} of ${fmtNumber(allItems.length)} ${allItems.length === 1 ? "photo" : "photos"}`
+    : `${fmtNumber(items.length)} ${items.length === 1 ? "photo" : "photos"}`;
+
+  if (!items.length) {
+    galleryEl.innerHTML = "";
+    if (emptyTitle) emptyTitle.textContent = "No matching photos";
+    const emptyDesc = document.getElementById("photos-empty-desc");
+    emptyDesc.textContent = `No photos match "${state.photosSearch.trim()}". Try another city or clear the search filter.`;
+    if (emptyBtn) emptyBtn.classList.add("hidden");
+    emptyEl.classList.remove("hidden");
+    return;
+  }
+
+  emptyEl.classList.add("hidden");
+
+  // Group by day + place so different places on the same day appear as separate groups
+  const groups = [];
+  const groupByKey = new Map();
+  items.forEach((item, globalIndex) => {
+    const dayKey = item.day_key || "unknown";
+    const key = photoGroupKey(item);
+    let grp = groupByKey.get(key);
+    if (!grp) {
+      grp = { groupKey: key, dayKey, city: item.city || "", coords: null, entries: [] };
+      groupByKey.set(key, grp);
+      groups.push(grp);
+    }
+    if (!grp.city && item.city) grp.city = item.city;
+    if (!grp.coords && item.lat !== null && item.lng !== null && item.lat !== undefined && item.lng !== undefined) {
+      grp.coords = { lat: item.lat, lng: item.lng };
+    }
+    grp.entries.push({ item, globalIndex });
+  });
+
+  galleryEl.innerHTML = groups
+    .map((grp) => {
+      const dateLabel = fmtPhotoDayHeader(grp.dayKey);
+      const cityText = cityOnly(grp.city);
+      const tilesHtml = grp.entries
+        .map(({ item, globalIndex }) => {
+          const alt = escapeHtml(item.caption || item.activity_name || "Activity photo");
+          const thumbSrc = escapeHtml(item.thumb_url || item.url);
+          return `
+            <button type="button" class="photo-tile" data-photo-idx="${globalIndex}" title="${alt}">
+              <img src="${thumbSrc}" alt="${alt}" loading="lazy" decoding="async" />
+            </button>
+          `;
+        })
+        .join("");
+      return `
+        <div class="photo-day-group" data-group-key="${escapeHtml(grp.groupKey)}">
+          <div class="photo-day-header">
+            <span class="photo-day-date">${escapeHtml(dateLabel)}</span>
+            <span class="photo-day-city" data-group-city="${escapeHtml(grp.groupKey)}">${escapeHtml(cityText)}</span>
+          </div>
+          <div class="photo-day-strip">${tilesHtml}</div>
+        </div>
+      `;
+    })
+    .join("");
+
+  galleryEl.querySelectorAll(".photo-tile").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.photoIdx);
+      if (!Number.isNaN(idx)) openPhotoLightbox(idx);
+    });
+  });
+}
+
+async function resolveMissingPhotoCities(items, seq) {
+  // Collect unique rounded coordinate cells for groups that don't yet have a cached city
+  const pendingByCell = new Map();
+  items.forEach((item) => {
+    if (item.city || item.lat === null || item.lng === null || item.lat === undefined || item.lng === undefined) {
+      return;
+    }
+    const cell = `${Number(item.lat).toFixed(2)},${Number(item.lng).toFixed(2)}`;
+    if (!pendingByCell.has(cell)) {
+      pendingByCell.set(cell, { lat: item.lat, lng: item.lng, groupKeys: new Set(), items: [] });
+    }
+    const entry = pendingByCell.get(cell);
+    entry.groupKeys.add(photoGroupKey(item));
+    entry.items.push(item);
+  });
+
+  let resolvedCount = 0;
+  for (const entry of pendingByCell.values()) {
+    if (seq !== state.reqSeq.photos || state.view !== "photos") return;
+    if (resolvedCount >= 12) break;
+    try {
+      const res = await apiPost("/api/map/resolve-place", { lat: entry.lat, lng: entry.lng });
+      const city = cityOnly(res && res.label);
+      if (city && !/^-?\d+\.\d+,\s*-?\d+\.\d+$/.test(city)) {
+        entry.items.forEach((it) => { it.city = city; });
+        entry.groupKeys.forEach((gk) => {
+          const el = document.querySelector(`[data-group-city="${CSS.escape(gk)}"]`);
+          if (el && !el.textContent) el.textContent = city;
+        });
+      }
+      resolvedCount += 1;
+      if (res && !res.cached) {
+        await new Promise((r) => setTimeout(r, 1100));
+      }
+    } catch {
+      break;
+    }
+  }
+}
+
+function openPhotoLightbox(index) {
+  if (!state.photosItems.length) return;
+  const clamped = (index + state.photosItems.length) % state.photosItems.length;
+  state.lightboxIndex = clamped;
+  const item = state.photosItems[clamped];
+
+  document.getElementById("lightbox-img").src = item.url;
+  document.getElementById("lightbox-img").alt = item.caption || item.activity_name || "Activity photo";
+  document.getElementById("lightbox-date").textContent = fmtPhotoDayHeader(item.day_key);
+  document.getElementById("lightbox-city").textContent = cityOnly(item.city);
+  document.getElementById("lightbox-sport").textContent = item.sport || "";
+  document.getElementById("lightbox-title").textContent = item.activity_name || "";
+
+  const capEl = document.getElementById("lightbox-caption");
+  if (item.caption) {
+    capEl.textContent = item.caption;
+    capEl.classList.remove("hidden");
+  } else {
+    capEl.textContent = "";
+    capEl.classList.add("hidden");
+  }
+
+  const showNav = state.photosItems.length > 1;
+  document.getElementById("lightbox-prev").classList.toggle("hidden", !showNav);
+  document.getElementById("lightbox-next").classList.toggle("hidden", !showNav);
+  document.getElementById("photo-lightbox").classList.remove("hidden");
+}
+
+function closePhotoLightbox() {
+  state.lightboxIndex = -1;
+  document.getElementById("photo-lightbox").classList.add("hidden");
+  document.getElementById("lightbox-img").src = "";
 }
 
 // ---------- Personal Bests & Records ----------
@@ -2005,7 +2613,7 @@ function renderRecordsCards(data) {
     cards.push({
       label: "Longest Distance",
       badge: r.sport,
-      value: `${fmtNumber(r.distance_km, 2)} km`,
+      value: fmtDist(r.distance_km, 2),
       accent: "accent-orange",
       sub: r.name,
       meta: `${r.date} · ${fmtDuration(r.moving_time)}`,
@@ -2020,7 +2628,7 @@ function renderRecordsCards(data) {
       value: fmtDuration(r.moving_time),
       accent: "",
       sub: r.name,
-      meta: `${r.date} · ${fmtNumber(r.distance_km, 1)} km`,
+      meta: `${r.date} · ${fmtDist(r.distance_km, 1)}`,
       actId: r.activity_id,
     });
   }
@@ -2029,10 +2637,10 @@ function renderRecordsCards(data) {
     cards.push({
       label: "Biggest Climb",
       badge: r.sport,
-      value: `${fmtNumber(r.elevation_m)} m`,
+      value: fmtElev(r.elevation_m),
       accent: "",
       sub: r.name,
-      meta: `${r.date} · ${fmtNumber(r.distance_km, 1)} km`,
+      meta: `${r.date} · ${fmtDist(r.distance_km, 1)}`,
       actId: r.activity_id,
     });
   }
@@ -2044,7 +2652,7 @@ function renderRecordsCards(data) {
       value: fmtPaceOrSpeed(r.average_speed, r.sport),
       accent: "accent-cyan",
       sub: r.name,
-      meta: `${r.date} · ${fmtNumber(r.distance_km, 1)} km`,
+      meta: `${r.date} · ${fmtDist(r.distance_km, 1)}`,
       actId: r.activity_id,
     });
   }
@@ -2076,10 +2684,10 @@ function renderRecordsCards(data) {
     cards.push({
       label: "Best Month",
       badge: `${m.sessions} sess`,
-      value: `${fmtNumber(m.distance_km, 1)} km`,
+      value: fmtDist(m.distance_km, 1),
       accent: "",
       sub: fmtMonthLabel(m.month),
-      meta: `${fmtNumber(m.moving_hours, 1)} h · ${fmtNumber(m.elevation_m)} m elev`,
+      meta: `${fmtNumber(m.moving_hours, 1)} h · ${fmtElev(m.elevation_m)} elev`,
       actId: null,
     });
   }
@@ -2088,7 +2696,7 @@ function renderRecordsCards(data) {
     cards.push({
       label: "Best Week",
       badge: `${w.sessions} sess`,
-      value: `${fmtNumber(w.distance_km, 1)} km`,
+      value: fmtDist(w.distance_km, 1),
       accent: "",
       sub: `Week of ${w.week_start}`,
       meta: `${fmtNumber(w.moving_hours, 1)} h moving time`,
@@ -2378,8 +2986,8 @@ function renderInsightHorizons(context) {
   const k365 = context.windows.last_365d.kpis;
 
   document.getElementById("ins-7d-sessions").textContent = `${k7.sessions} ${k7.sessions === 1 ? "session" : "sessions"}`;
-  document.getElementById("ins-7d-dist").textContent = `${fmtNumber(k7.distance_km, 1)} km`;
-  document.getElementById("ins-7d-meta").textContent = `${fmtNumber(k7.moving_hours, 1)} h · ${fmtNumber(k7.elevation_m)} m elev`;
+  document.getElementById("ins-7d-dist").textContent = fmtDist(k7.distance_km, 1);
+  document.getElementById("ins-7d-meta").textContent = `${fmtNumber(k7.moving_hours, 1)} h · ${fmtElev(k7.elevation_m)} elev`;
   document.getElementById("ins-7d-perf").textContent =
     `Pace/Speed: ${fmtPaceOrSpeed(k7.avg_speed_mps, sport)} · Avg HR: ${k7.avg_hr ? `${k7.avg_hr} bpm` : "—"}`;
 
@@ -2391,16 +2999,16 @@ function renderInsightHorizons(context) {
     delta30 = "new";
   }
   document.getElementById("ins-30d-sessions").textContent = `${k30.sessions} ${k30.sessions === 1 ? "session" : "sessions"}`;
-  document.getElementById("ins-30d-dist").textContent = `${fmtNumber(k30.distance_km, 1)} km`;
-  document.getElementById("ins-30d-meta").textContent = `${fmtNumber(k30.moving_hours, 1)} h · ${fmtNumber(k30.elevation_m)} m elev`;
+  document.getElementById("ins-30d-dist").textContent = fmtDist(k30.distance_km, 1);
+  document.getElementById("ins-30d-meta").textContent = `${fmtNumber(k30.moving_hours, 1)} h · ${fmtElev(k30.elevation_m)} elev`;
   document.getElementById("ins-30d-perf").textContent =
     `vs prev 30d: ${delta30} · Avg HR: ${k30.avg_hr ? `${k30.avg_hr} bpm` : "—"}`;
 
   document.getElementById("ins-365d-sessions").textContent = `${k365.sessions} ${k365.sessions === 1 ? "session" : "sessions"}`;
-  document.getElementById("ins-365d-dist").textContent = `${fmtNumber(k365.distance_km, 1)} km`;
-  document.getElementById("ins-365d-meta").textContent = `${fmtNumber(k365.moving_hours, 1)} h · ${fmtNumber(k365.elevation_m)} m elev`;
+  document.getElementById("ins-365d-dist").textContent = fmtDist(k365.distance_km, 1);
+  document.getElementById("ins-365d-meta").textContent = `${fmtNumber(k365.moving_hours, 1)} h · ${fmtElev(k365.elevation_m)} elev`;
   document.getElementById("ins-365d-perf").textContent =
-    `Longest: ${k365.longest_km ? `${fmtNumber(k365.longest_km, 1)} km` : "—"} · Avg HR: ${k365.avg_hr ? `${k365.avg_hr} bpm` : "—"}`;
+    `Longest: ${k365.longest_km ? fmtDist(k365.longest_km, 1) : "—"} · Avg HR: ${k365.avg_hr ? `${k365.avg_hr} bpm` : "—"}`;
 }
 
 function renderInsightHistorySelect(history) {
@@ -2463,7 +3071,7 @@ function renderSelectedInsight() {
   const chips = [
     `<span class="insight-chip">Generated <strong>${escapeHtml(fmtDateTimeLocal(item.generated_at))}</strong></span>`,
     `<span class="insight-chip">Model <strong>${escapeHtml(item.provider)} / ${escapeHtml(item.model)}</strong></span>`,
-    `<span class="insight-chip">Data <strong>7d: ${fmtNumber(d7.distance_km || 0, 1)} km (${d7.sessions || 0}) · 30d: ${fmtNumber(d30.distance_km || 0, 1)} km (${d30.sessions || 0}) · 365d: ${fmtNumber(d365.distance_km || 0, 1)} km (${d365.sessions || 0})</strong></span>`,
+    `<span class="insight-chip">Data <strong>7d: ${fmtDist(d7.distance_km || 0, 1)} (${d7.sessions || 0}) · 30d: ${fmtDist(d30.distance_km || 0, 1)} (${d30.sessions || 0}) · 365d: ${fmtDist(d365.distance_km || 0, 1)} (${d365.sessions || 0})</strong></span>`,
   ];
   if (item.latest_activity_date) {
     chips.push(
@@ -2654,20 +3262,27 @@ async function deleteSelectedInsight() {
 
 function initApp() {
   // Attach all UI handlers first so navigation and buttons always work
-  const brandLink = document.getElementById("brand-link");
-  if (brandLink) {
-    brandLink.addEventListener("click", (e) => {
-      e.preventDefault();
-      apiPost("/api/open-repo").catch(() => {
-        window.open("https://github.com/carloaugx/peakpulse", "_blank", "noopener,noreferrer");
-      });
+  const openGithubRepo = (e) => {
+    e.preventDefault();
+    apiPost("/api/open-repo").catch(() => {
+      window.open("https://github.com/carloaugx/peakpulse", "_blank", "noopener,noreferrer");
     });
-  }
+  };
+  const brandLink = document.getElementById("brand-link");
+  if (brandLink) brandLink.addEventListener("click", openGithubRepo);
+  const sidebarGithubLink = document.getElementById("sidebar-github-link");
+  if (sidebarGithubLink) sidebarGithubLink.addEventListener("click", openGithubRepo);
 
-  document.getElementById("theme-toggle").addEventListener("click", () => {
-    const current = document.documentElement.getAttribute("data-theme");
-    applyTheme(current === "dark" ? "light" : "dark");
-  });
+  if (window.matchMedia) {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onSystemThemeChange = () => {
+      if (state.settings.color_scheme === "auto") {
+        state.settings.system_theme = mq.matches ? "dark" : "light";
+        applyTheme("auto");
+      }
+    };
+    if (mq.addEventListener) mq.addEventListener("change", onSystemThemeChange);
+  }
 
   document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.addEventListener("click", () => switchView(btn.dataset.view));
@@ -2679,6 +3294,7 @@ function initApp() {
     if (state.view === "overview") loadOverview().catch(console.error);
     if (state.view === "places") loadPlacesMap().catch(console.error);
     if (state.view === "activities") loadActivities().catch(console.error);
+    if (state.view === "photos") loadPhotos().catch(console.error);
     if (state.view === "records") loadRecords().catch(console.error);
   });
 
@@ -2709,7 +3325,10 @@ function initApp() {
   });
 
   document.getElementById("insight-language").addEventListener("change", (e) => {
-    safeStorageSet("peakpulse-insight-lang", e.target.value);
+    const lang = e.target.value;
+    state.settings.coach_language = lang;
+    safeStorageSet("peakpulse-insight-lang", lang);
+    apiPost("/api/settings", { coach_language: lang }).catch(console.error);
   });
 
   document.getElementById("insight-goal-input").addEventListener("blur", () => {
@@ -2764,6 +3383,7 @@ function initApp() {
     if (state.view === "overview") loadOverview().catch(console.error);
     if (state.view === "places") loadPlacesMap().catch(console.error);
     if (state.view === "activities") loadActivities().catch(console.error);
+    if (state.view === "photos") loadPhotos().catch(console.error);
     if (state.view === "records") loadRecords().catch(console.error);
   });
 
@@ -2880,12 +3500,93 @@ function initApp() {
     });
   });
 
-  document.getElementById("opt-auto-sync").addEventListener("change", async (e) => {
-    try {
-      await apiPost("/api/settings", { auto_sync_on_startup: e.target.checked });
-    } catch (err) {
-      alert(err.message);
+  // Settings tab controls
+  document.querySelectorAll("#set-color-scheme .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const scheme = btn.dataset.scheme;
+      state.settings.color_scheme = scheme;
+      applyTheme(scheme);
+      renderSettingsControls();
+      persistSettings({ color_scheme: scheme }).catch((err) => alert(err.message));
+    });
+  });
+
+  document.querySelectorAll("#set-unit-system .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const unit = btn.dataset.unit;
+      state.settings.unit_system = unit;
+      renderSettingsControls();
+      rerenderActiveViewForUnits();
+      persistSettings({ unit_system: unit }).catch((err) => alert(err.message));
+    });
+  });
+
+  document.getElementById("set-default-sport").addEventListener("change", (e) => {
+    const sport = e.target.value || "All";
+    state.settings.default_sport = sport;
+    applyDefaultSport(sport);
+    persistSettings({ default_sport: sport }).catch((err) => alert(err.message));
+  });
+
+  document.getElementById("set-photos-enabled").addEventListener("change", (e) => {
+    const enabled = e.target.checked;
+    state.settings.photos_enabled = enabled;
+    applyPhotosVisibility();
+    persistSettings({ photos_enabled: enabled }).catch((err) => alert(err.message));
+  });
+
+  document.getElementById("btn-photos-sync-now").addEventListener("click", () => triggerSync("delta"));
+  document.getElementById("btn-photos-empty-sync").addEventListener("click", () => triggerSync("delta"));
+
+  let photosSearchTimer = null;
+  const photosSearchEl = document.getElementById("photos-search");
+  if (photosSearchEl) {
+    photosSearchEl.addEventListener("input", (e) => {
+      clearTimeout(photosSearchTimer);
+      photosSearchTimer = setTimeout(() => {
+        state.photosSearch = e.target.value || "";
+        if (state.photosData) renderPhotosGallery(state.photosData);
+      }, 160);
+    });
+  }
+
+  document.getElementById("lightbox-close").addEventListener("click", closePhotoLightbox);
+  document.getElementById("lightbox-prev").addEventListener("click", () => {
+    if (state.lightboxIndex >= 0) openPhotoLightbox(state.lightboxIndex - 1);
+  });
+  document.getElementById("lightbox-next").addEventListener("click", () => {
+    if (state.lightboxIndex >= 0) openPhotoLightbox(state.lightboxIndex + 1);
+  });
+  document.getElementById("lightbox-open-activity").addEventListener("click", () => {
+    const item = state.photosItems[state.lightboxIndex];
+    if (!item) return;
+    closePhotoLightbox();
+    switchView("activities");
+    openActivityDetail(item.activity_id);
+  });
+  document.getElementById("photo-lightbox").addEventListener("click", (e) => {
+    if (e.target.id === "photo-lightbox" || e.target.classList.contains("lightbox-stage")) {
+      closePhotoLightbox();
     }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (state.lightboxIndex < 0) return;
+    if (e.key === "Escape") closePhotoLightbox();
+    else if (e.key === "ArrowLeft") openPhotoLightbox(state.lightboxIndex - 1);
+    else if (e.key === "ArrowRight") openPhotoLightbox(state.lightboxIndex + 1);
+  });
+
+  document.getElementById("set-insights-enabled").addEventListener("change", (e) => {
+    const enabled = e.target.checked;
+    state.settings.insights_enabled = enabled;
+    applyInsightsVisibility();
+    persistSettings({ insights_enabled: enabled }).catch((err) => alert(err.message));
+  });
+
+  document.getElementById("set-auto-sync").addEventListener("change", (e) => {
+    const enabled = e.target.checked;
+    state.settings.auto_sync_on_startup = enabled;
+    persistSettings({ auto_sync_on_startup: enabled }).catch((err) => alert(err.message));
   });
 
   document.getElementById("btn-sync-delta").addEventListener("click", () => triggerSync("delta"));
@@ -2899,29 +3600,39 @@ function initApp() {
     }
   });
 
-  const savedTheme = safeStorageGet("peakpulse-theme", "light");
-  applyTheme(savedTheme);
-
-  const savedLang = safeStorageGet("peakpulse-insight-lang", "it");
-  const langEl = document.getElementById("insight-language");
-  if (langEl && (savedLang === "it" || savedLang === "en")) {
-    langEl.value = savedLang;
-  }
+  const cachedScheme = safeStorageGet("peakpulse-theme", "auto");
+  applyTheme(cachedScheme);
 
   document.getElementById("monthly-topbar-controls").style.display = "flex";
   document.getElementById("insights-topbar-controls").style.display = "none";
+  document.getElementById("records-topbar-controls").style.display = "none";
   document.getElementById("filter-sport").style.display = "none";
   document.getElementById("filter-year").style.display = "none";
-  loadMonthly().catch(console.error);
-  // Preload global year/sport filter options in background for other tabs
-  apiGet("/api/overview")
-    .then((d) => {
-      state.overviewData = d;
-      populateFilterDropdowns(d.filters);
+
+  // Load persisted settings from SQLite before initial dashboard load
+  apiGet("/api/settings")
+    .then((cfg) => {
+      applyLoadedSettings(cfg, { applySport: true });
     })
-    .catch(() => {});
-  loadStatus().catch(console.error);
-  connectSyncEvents();
+    .catch(() => {
+      const savedLang = safeStorageGet("peakpulse-insight-lang", "it");
+      const langEl = document.getElementById("insight-language");
+      if (langEl && (savedLang === "it" || savedLang === "en")) {
+        langEl.value = savedLang;
+      }
+    })
+    .finally(() => {
+      loadMonthly().catch(console.error);
+      // Preload global year/sport filter options in background for other tabs
+      apiGet("/api/overview")
+        .then((d) => {
+          state.overviewData = d;
+          populateFilterDropdowns(d.filters);
+        })
+        .catch(() => {});
+      loadStatus().catch(console.error);
+      connectSyncEvents();
+    });
 }
 
 if (document.readyState === "loading") {

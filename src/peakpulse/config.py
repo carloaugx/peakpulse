@@ -26,6 +26,10 @@ class Settings:
         return self.data_dir / "streams"
 
     @property
+    def photos_dir(self) -> Path:
+        return self.data_dir / "photos"
+
+    @property
     def tokens_path(self) -> Path:
         return self.data_dir / "tokens.json"
 

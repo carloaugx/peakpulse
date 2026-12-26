@@ -30,8 +30,55 @@ class SyncReport:
     details_synced: int = 0
     streams_synced: int = 0
     stream_points_saved: int = 0
+    photos_synced: int = 0
+    photos_downloaded: int = 0
     stopped_by_rate_limit: str | None = None  # "short_term" | "daily" | None
     cancelled: bool = False
+
+
+def _pick_best_photo_url(urls: Any) -> str | None:
+    if not isinstance(urls, dict) or not urls:
+        return None
+    best_url: str | None = None
+    best_size = -1
+    for k, v in urls.items():
+        if not isinstance(v, str) or not v.startswith(("http://", "https://")):
+            continue
+        try:
+            size_num = int(str(k))
+        except ValueError:
+            size_num = 0
+        if size_num >= best_size:
+            best_size = size_num
+            best_url = v
+    return best_url
+
+
+def _fallback_primary_photos(raw_detail_json: str | None, activity_id: int) -> list[dict[str, Any]]:
+    if not raw_detail_json:
+        return []
+    try:
+        detail = json.loads(raw_detail_json)
+    except Exception:
+        return []
+    photos_obj = detail.get("photos")
+    if not isinstance(photos_obj, dict):
+        return []
+    primary = photos_obj.get("primary")
+    if not isinstance(primary, dict):
+        return []
+    uid = primary.get("unique_id") or f"primary_{activity_id}"
+    return [
+        {
+            "unique_id": str(uid),
+            "activity_id": activity_id,
+            "source": primary.get("source"),
+            "urls": primary.get("urls") or {},
+            "default_photo": True,
+            "created_at_local": detail.get("start_date_local"),
+            "created_at": detail.get("start_date"),
+        }
+    ]
 
 
 def _save_rate_limit(storage: Storage, rl: RateLimitInfo) -> None:
@@ -151,6 +198,7 @@ def run_sync(
     lookback_days: int = 7,
     include_details: bool = True,
     include_streams: bool = True,
+    include_photos: bool = False,
     limit: int | None = None,
     wait_on_short_limit: bool = True,
     stop_event: threading.Event | None = None,
@@ -158,6 +206,7 @@ def run_sync(
     on_log: LogCallback | None = None,
 ) -> SyncReport:
     report = SyncReport()
+    total_phases = 4 if include_photos else 3
 
     def _emit_log(level: str, text: str) -> None:
         if on_log:
@@ -179,11 +228,11 @@ def run_sync(
     after_epoch: int | None = None
     if latest_epoch is not None:
         after_epoch = max(0, latest_epoch - lookback_days * 86400)
-        msg = f"Phase 1/3 — Incremental activity sync ({lookback_days}-day lookback)"
+        msg = f"Phase 1/{total_phases} — Incremental activity sync ({lookback_days}-day lookback)"
         console.print(f"[cyan]{msg}[/cyan]")
         _emit_log("info", msg)
     else:
-        msg = "Phase 1/3 — Full activity list import"
+        msg = f"Phase 1/{total_phases} — Full activity list import"
         console.print(f"[cyan]{msg}[/cyan]")
         _emit_log("info", msg)
 
@@ -245,7 +294,7 @@ def run_sync(
     if include_details:
         missing_details = storage.get_activities_missing_details(limit=limit)
         if missing_details:
-            msg = f"Phase 2/3 — Details, laps, splits, and gear ({len(missing_details)} activities)"
+            msg = f"Phase 2/{total_phases} — Details, laps, splits, and gear ({len(missing_details)} activities)"
             console.print(f"[cyan]{msg}[/cyan]")
             _emit_log("info", msg)
             _emit_progress(
@@ -299,7 +348,7 @@ def run_sync(
                         }
                     )
         else:
-            msg = "Phase 2/3 — All activity details are already synced."
+            msg = f"Phase 2/{total_phases} — All activity details are already synced."
             console.print(f"[green]{msg}[/green]")
             _emit_log("success", msg)
 
@@ -307,7 +356,7 @@ def run_sync(
     if include_streams:
         missing_streams = storage.get_activities_missing_streams(limit=limit)
         if missing_streams:
-            msg = f"Phase 3/3 — Per-second streams (Parquet) ({len(missing_streams)} activities)"
+            msg = f"Phase 3/{total_phases} — Per-second streams (Parquet) ({len(missing_streams)} activities)"
             console.print(f"[cyan]{msg}[/cyan]")
             _emit_log("info", msg)
             _emit_progress(
@@ -365,7 +414,129 @@ def run_sync(
                         }
                     )
         else:
-            msg = "Phase 3/3 — All activity streams are already synced."
+            msg = f"Phase 3/{total_phases} — All activity streams are already synced."
+            console.print(f"[green]{msg}[/green]")
+            _emit_log("success", msg)
+
+    # Phase 4: Activity photos (optional, controlled by photos_enabled setting)
+    if include_photos:
+        missing_photos = storage.get_activities_missing_photos(limit=limit)
+        if missing_photos:
+            msg = f"Phase 4/4 — Activity photos ({len(missing_photos)} activities)"
+            console.print(f"[cyan]{msg}[/cyan]")
+            _emit_log("info", msg)
+            _emit_progress(
+                {
+                    "phase": "photos",
+                    "current": 0,
+                    "total": len(missing_photos),
+                    "message": msg,
+                }
+            )
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                TaskProgressColumn(),
+                TimeElapsedColumn(),
+                console=console,
+                disable=on_progress is not None,
+            ) as progress:
+                task = progress.add_task("Activity photos", total=len(missing_photos))
+                for idx, item in enumerate(missing_photos, start=1):
+                    act_id = int(item["id"])
+                    try:
+                        photos_list, stopped, cancelled = _run_with_rate_limit(
+                            lambda aid=act_id: client.get_activity_photos(aid),
+                            client=client,
+                            console=console,
+                            wait_on_short_limit=wait_on_short_limit,
+                            stop_event=stop_event,
+                            on_progress=_emit_progress,
+                            on_log=_emit_log,
+                        )
+                    except Exception as exc:
+                        _emit_log(
+                            "warning",
+                            f"Photos endpoint error for activity {act_id}, trying primary photo fallback: {exc}",
+                        )
+                        photos_list = _fallback_primary_photos(item.get("raw_detail_json"), act_id)
+                        stopped = None
+                        cancelled = False
+
+                    if cancelled:
+                        report.cancelled = True
+                        return report
+                    if stopped:
+                        report.stopped_by_rate_limit = stopped
+                        _emit_progress(
+                            {"phase": "rate_limited", "message": f"Stopped by {stopped} rate limit"}
+                        )
+                        return report
+
+                    resolved_photos = (
+                        photos_list
+                        if isinstance(photos_list, list) and photos_list
+                        else _fallback_primary_photos(item.get("raw_detail_json"), act_id)
+                    )
+                    existing_paths = storage.get_existing_photo_paths(act_id)
+                    downloaded_here = 0
+
+                    for photo in resolved_photos:
+                        if stop_event and stop_event.is_set():
+                            report.cancelled = True
+                            return report
+                        uid = str(photo.get("unique_id") or "").strip()
+                        if not uid:
+                            continue
+                        best_url = _pick_best_photo_url(photo.get("urls"))
+                        local_path = existing_paths.get(uid)
+                        file_size: int | None = None
+
+                        if not local_path and best_url:
+                            try:
+                                raw_bytes, content_type = client.download_photo_bytes(best_url)
+                                if raw_bytes:
+                                    _, local_path, file_size = storage.save_photo_file(
+                                        activity_id=act_id,
+                                        start_date=item.get("start_date_local") or item.get("start_date"),
+                                        unique_id=uid,
+                                        data=raw_bytes,
+                                        content_type=content_type,
+                                    )
+                                    downloaded_here += 1
+                            except Exception as exc:
+                                _emit_log(
+                                    "warning",
+                                    f"Failed downloading photo {uid} for activity {act_id}: {exc}",
+                                )
+
+                        storage.upsert_activity_photo(
+                            act_id,
+                            photo,
+                            source_url=best_url,
+                            local_path=local_path,
+                            file_size=file_size,
+                            commit=False,
+                        )
+
+                    storage.mark_activity_photos_synced(act_id)
+                    report.photos_synced += 1
+                    report.photos_downloaded += downloaded_here
+                    progress.advance(task, 1)
+                    _emit_progress(
+                        {
+                            "phase": "photos",
+                            "current": idx,
+                            "total": len(missing_photos),
+                            "message": (
+                                f"Synced photos ({idx}/{len(missing_photos)}): "
+                                f"{item.get('name') or act_id} (+{downloaded_here} saved)"
+                            ),
+                        }
+                    )
+        else:
+            msg = "Phase 4/4 — All activity photos are already synced."
             console.print(f"[green]{msg}[/green]")
             _emit_log("success", msg)
 

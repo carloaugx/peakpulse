@@ -3,6 +3,7 @@ from __future__ import annotations
 import calendar
 import json
 import math
+import re
 import sqlite3
 import threading
 import time
@@ -16,6 +17,7 @@ import pyarrow.parquet as pq
 _DB_INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[Path] = set()
 _PARQUET_SIZE_CACHE: dict[Path, tuple[float, int]] = {}
+_PHOTOS_SIZE_CACHE: dict[Path, tuple[float, int]] = {}
 _POLYLINE_CACHE: dict[int, list[list[float]]] = {}
 _HR_ZONES_CACHE: dict[tuple[int, int], tuple[int, int, int, int, int]] = {}
 _BEST_EFFORTS_CACHE: dict[tuple[int, str], list[dict[str, Any]]] = {}
@@ -107,6 +109,8 @@ CREATE TABLE IF NOT EXISTS activities (
     streams_synced_at TEXT,
     streams_path TEXT,
     streams_point_count INTEGER,
+    total_photo_count INTEGER,
+    photos_synced_at TEXT,
     updated_at TEXT NOT NULL
 );
 
@@ -199,6 +203,28 @@ CREATE TABLE IF NOT EXISTS coach_goals (
     goal TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS activity_photos (
+    unique_id TEXT PRIMARY KEY,
+    activity_id INTEGER NOT NULL,
+    caption TEXT,
+    created_at TEXT,
+    created_at_local TEXT,
+    source INTEGER,
+    is_primary INTEGER DEFAULT 0,
+    media_type INTEGER DEFAULT 1,
+    lat REAL,
+    lng REAL,
+    source_url TEXT,
+    local_path TEXT,
+    file_size INTEGER,
+    raw_json TEXT,
+    downloaded_at TEXT,
+    FOREIGN KEY (activity_id) REFERENCES activities(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_activity_photos_activity ON activity_photos(activity_id);
+CREATE INDEX IF NOT EXISTS idx_activity_photos_created ON activity_photos(created_at_local);
 """
 
 STREAM_SCHEMA = pa.schema(
@@ -283,9 +309,10 @@ def _decode_polyline(encoded: str) -> list[list[float]]:
 
 
 class Storage:
-    def __init__(self, db_path: Path, streams_dir: Path) -> None:
+    def __init__(self, db_path: Path, streams_dir: Path, photos_dir: Path | None = None) -> None:
         self.db_path = db_path
         self.streams_dir = streams_dir
+        self.photos_dir = photos_dir or (self.db_path.parent / "photos")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.streams_dir.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.db_path, timeout=10.0)
@@ -317,6 +344,29 @@ class Storage:
                 """
             )
             self.conn.commit()
+
+        if "total_photo_count" not in cols:
+            self.conn.execute("ALTER TABLE activities ADD COLUMN total_photo_count INTEGER")
+            self.conn.execute(
+                """
+                UPDATE activities
+                SET total_photo_count = COALESCE(
+                    CAST(json_extract(raw_detail_json, '$.total_photo_count') AS INTEGER),
+                    CAST(json_extract(raw_summary_json, '$.total_photo_count') AS INTEGER),
+                    0
+                )
+                WHERE raw_detail_json IS NOT NULL OR raw_summary_json IS NOT NULL
+                """
+            )
+            self.conn.commit()
+
+        if "photos_synced_at" not in cols:
+            self.conn.execute("ALTER TABLE activities ADD COLUMN photos_synced_at TEXT")
+            self.conn.commit()
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_activities_photos_synced ON activities(photos_synced_at)"
+        )
+        self.conn.commit()
 
         # Invalidate older coarse (zoom=10 / 15km) place_cache entries once
         if self.get_sync_state("place_cache_version") != "2":
@@ -458,7 +508,7 @@ class Storage:
                 kilojoules, suffer_score, average_temp, gear_id,
                 commute, trainer, manual, private, workout_type,
                 start_lat, start_lng, end_lat, end_lng,
-                map_summary_polyline, raw_summary_json, updated_at
+                map_summary_polyline, raw_summary_json, total_photo_count, updated_at
             ) VALUES (
                 ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?,
@@ -468,7 +518,7 @@ class Storage:
                 ?, ?, ?, ?,
                 ?, ?, ?, ?, ?,
                 ?, ?, ?, ?,
-                ?, ?, ?
+                ?, ?, ?, ?
             )
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
@@ -507,6 +557,12 @@ class Storage:
                 end_lng = excluded.end_lng,
                 map_summary_polyline = excluded.map_summary_polyline,
                 raw_summary_json = excluded.raw_summary_json,
+                total_photo_count = COALESCE(excluded.total_photo_count, activities.total_photo_count),
+                photos_synced_at = CASE
+                    WHEN COALESCE(excluded.total_photo_count, 0) > COALESCE(activities.total_photo_count, 0)
+                    THEN NULL
+                    ELSE activities.photos_synced_at
+                END,
                 updated_at = excluded.updated_at
             """,
             (
@@ -547,6 +603,7 @@ class Storage:
                 end_lng,
                 activity_map.get("summary_polyline"),
                 json.dumps(activity, ensure_ascii=False),
+                activity.get("total_photo_count"),
                 now,
             ),
         )
@@ -791,6 +848,325 @@ class Storage:
             params = (limit,)
         return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
 
+    def get_activities_missing_photos(self, limit: int | None = None) -> list[dict[str, Any]]:
+        sql = """
+            SELECT id, name, start_date, start_date_local, total_photo_count, raw_detail_json
+            FROM activities
+            WHERE COALESCE(total_photo_count, 0) > 0
+              AND photos_synced_at IS NULL
+            ORDER BY start_epoch DESC, id DESC
+        """
+        params: tuple[Any, ...] = ()
+        if limit is not None:
+            sql += " LIMIT ?"
+            params = (limit,)
+        return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+
+    @staticmethod
+    def _safe_photo_id(unique_id: str) -> str:
+        cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", str(unique_id).strip())
+        return cleaned[:120] or "photo"
+
+    @staticmethod
+    def _ext_from_content_type(content_type: str | None) -> str:
+        ct = (content_type or "").split(";")[0].strip().lower()
+        if ct == "image/png":
+            return ".png"
+        if ct == "image/webp":
+            return ".webp"
+        if ct == "image/gif":
+            return ".gif"
+        return ".jpg"
+
+    def save_photo_file(
+        self,
+        activity_id: int,
+        start_date: str | None,
+        unique_id: str,
+        data: bytes,
+        content_type: str | None = None,
+    ) -> tuple[Path, str, int]:
+        """Write downloaded photo bytes to disk and return (abs_path, rel_path, size)."""
+        year = (start_date or "unknown")[:4]
+        if not year.isdigit():
+            year = "unknown"
+        safe_id = self._safe_photo_id(unique_id)
+        ext = self._ext_from_content_type(content_type)
+        act_dir = self.photos_dir / year / str(activity_id)
+        act_dir.mkdir(parents=True, exist_ok=True)
+        out_path = act_dir / f"{safe_id}{ext}"
+        tmp_path = act_dir / f".{safe_id}{ext}.tmp"
+        tmp_path.write_bytes(data)
+        tmp_path.replace(out_path)
+        rel_path = str(out_path.relative_to(self.db_path.parent))
+        _PHOTOS_SIZE_CACHE.pop(self.photos_dir.resolve(), None)
+        return out_path, rel_path, len(data)
+
+    def get_existing_photo_paths(self, activity_id: int) -> dict[str, str]:
+        rows = self.conn.execute(
+            """
+            SELECT unique_id, local_path
+            FROM activity_photos
+            WHERE activity_id = ? AND local_path IS NOT NULL
+            """,
+            (activity_id,),
+        ).fetchall()
+        result: dict[str, str] = {}
+        for r in rows:
+            rel = str(r["local_path"])
+            if (self.db_path.parent / rel).exists():
+                result[str(r["unique_id"])] = rel
+        return result
+
+    def upsert_activity_photo(
+        self,
+        activity_id: int,
+        photo: dict[str, Any],
+        *,
+        source_url: str | None,
+        local_path: str | None,
+        file_size: int | None,
+        commit: bool = True,
+    ) -> None:
+        unique_id = str(photo.get("unique_id") or "").strip()
+        if not unique_id:
+            return
+        lat, lng = _split_latlng(photo.get("location"))
+        now = _utc_now_iso()
+        self.conn.execute(
+            """
+            INSERT INTO activity_photos (
+                unique_id, activity_id, caption, created_at, created_at_local,
+                source, is_primary, media_type, lat, lng,
+                source_url, local_path, file_size, raw_json, downloaded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(unique_id) DO UPDATE SET
+                caption = COALESCE(excluded.caption, activity_photos.caption),
+                created_at = COALESCE(excluded.created_at, activity_photos.created_at),
+                created_at_local = COALESCE(excluded.created_at_local, activity_photos.created_at_local),
+                source = COALESCE(excluded.source, activity_photos.source),
+                is_primary = excluded.is_primary,
+                media_type = COALESCE(excluded.media_type, activity_photos.media_type),
+                lat = COALESCE(excluded.lat, activity_photos.lat),
+                lng = COALESCE(excluded.lng, activity_photos.lng),
+                source_url = COALESCE(excluded.source_url, activity_photos.source_url),
+                local_path = COALESCE(excluded.local_path, activity_photos.local_path),
+                file_size = COALESCE(excluded.file_size, activity_photos.file_size),
+                raw_json = excluded.raw_json,
+                downloaded_at = COALESCE(excluded.downloaded_at, activity_photos.downloaded_at)
+            """,
+            (
+                unique_id,
+                activity_id,
+                (photo.get("caption") or "").strip() or None,
+                photo.get("created_at"),
+                photo.get("created_at_local"),
+                photo.get("source"),
+                int(bool(photo.get("default_photo"))),
+                photo.get("type") if isinstance(photo.get("type"), int) else 1,
+                lat,
+                lng,
+                source_url,
+                local_path,
+                file_size,
+                json.dumps(photo, ensure_ascii=False),
+                now if local_path else None,
+            ),
+        )
+        if commit:
+            self.conn.commit()
+
+    def mark_activity_photos_synced(self, activity_id: int) -> None:
+        now = _utc_now_iso()
+        self.conn.execute(
+            "UPDATE activities SET photos_synced_at = ?, updated_at = ? WHERE id = ?",
+            (now, now, activity_id),
+        )
+        self.conn.commit()
+
+    def get_photo_file_path(self, unique_id: str) -> Path | None:
+        row = self.conn.execute(
+            "SELECT local_path FROM activity_photos WHERE unique_id = ?",
+            (unique_id,),
+        ).fetchone()
+        if not row or not row["local_path"]:
+            return None
+        file_path = (self.db_path.parent / row["local_path"]).resolve()
+        photos_root = self.photos_dir.resolve()
+        if not file_path.is_relative_to(photos_root) or not file_path.exists():
+            return None
+        return file_path
+
+    def get_or_create_photo_thumbnail(
+        self, unique_id: str, max_height: int = 420
+    ) -> Path | None:
+        """Return a cached JPEG thumbnail for the gallery grid (or generate it lazily)."""
+        orig_path = self.get_photo_file_path(unique_id)
+        if not orig_path:
+            return None
+
+        thumbs_dir = self.photos_dir / ".thumbs"
+        safe_id = self._safe_photo_id(unique_id)
+        thumb_path = thumbs_dir / f"{safe_id}.jpg"
+        try:
+            if thumb_path.exists() and thumb_path.stat().st_mtime >= orig_path.stat().st_mtime:
+                return thumb_path
+        except OSError:
+            pass
+
+        tmp_path = thumbs_dir / f".{safe_id}.jpg.tmp.{threading.get_ident()}"
+        try:
+            from PIL import Image, ImageOps
+
+            Image.MAX_IMAGE_PIXELS = 80_000_000
+            thumbs_dir.mkdir(parents=True, exist_ok=True)
+            with Image.open(orig_path) as img:
+                img = ImageOps.exif_transpose(img)
+                if img.mode != "RGB":
+                    img = img.convert("RGB")
+                w, h = img.size
+                if h > max_height and h > 0:
+                    new_w = max(1, int(round(w * (max_height / h))))
+                    img = img.resize((new_w, max_height), Image.Resampling.LANCZOS)
+                img.save(tmp_path, format="JPEG", quality=82, optimize=True)
+                tmp_path.replace(thumb_path)
+            _PHOTOS_SIZE_CACHE.pop(self.photos_dir.resolve(), None)
+            return thumb_path
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return orig_path
+
+    def list_photos(
+        self,
+        sport: str | None = None,
+        year: int | None = None,
+        search: str | None = None,
+    ) -> dict[str, Any]:
+        """Return locally cached activity photos for the Google Photos-style gallery."""
+        available_sports = [
+            r["sport"]
+            for r in self.conn.execute(
+                """
+                SELECT COALESCE(a.sport_type, a.type, 'Unknown') AS sport, COUNT(*) AS cnt
+                FROM activity_photos p
+                JOIN activities a ON a.id = p.activity_id
+                WHERE p.local_path IS NOT NULL
+                GROUP BY sport
+                ORDER BY cnt DESC, sport ASC
+                """
+            ).fetchall()
+        ]
+        available_years = [
+            int(r["yr"])
+            for r in self.conn.execute(
+                """
+                SELECT DISTINCT substr(COALESCE(a.start_date_local, p.created_at_local), 1, 4) AS yr
+                FROM activity_photos p
+                JOIN activities a ON a.id = p.activity_id
+                WHERE p.local_path IS NOT NULL
+                  AND COALESCE(a.start_date_local, p.created_at_local) IS NOT NULL
+                  AND length(COALESCE(a.start_date_local, p.created_at_local)) >= 4
+                ORDER BY yr DESC
+                """
+            ).fetchall()
+            if r["yr"] and str(r["yr"]).isdigit()
+        ]
+
+        clauses = ["p.local_path IS NOT NULL"]
+        params: list[Any] = []
+        if sport and sport != "All":
+            clauses.append("COALESCE(a.sport_type, a.type, 'Unknown') = ?")
+            params.append(sport)
+        if year:
+            clauses.append("substr(COALESCE(a.start_date_local, p.created_at_local), 1, 4) = ?")
+            params.append(str(year))
+
+        where_sql = " AND ".join(clauses)
+        rows = self.conn.execute(
+            f"""
+            SELECT
+                p.unique_id,
+                p.activity_id,
+                p.caption,
+                p.created_at_local,
+                p.is_primary,
+                p.lat AS photo_lat,
+                p.lng AS photo_lng,
+                a.name AS activity_name,
+                COALESCE(a.sport_type, a.type, 'Unknown') AS sport,
+                a.start_date_local AS activity_date_local,
+                a.start_lat,
+                a.start_lng,
+                a.distance,
+                a.moving_time
+            FROM activity_photos p
+            JOIN activities a ON a.id = p.activity_id
+            WHERE {where_sql}
+            ORDER BY COALESCE(a.start_date_local, p.created_at_local) DESC,
+                     a.id DESC,
+                     p.is_primary DESC,
+                     p.created_at_local ASC,
+                     p.unique_id ASC
+            """,
+            params,
+        ).fetchall()
+
+        exact_places, point_places = self._load_place_lookup()
+        search_q = (search or "").strip().lower()
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            act_lat = r["start_lat"]
+            act_lng = r["start_lng"]
+            # Prefer activity start location for city name (as requested), fallback to photo GPS
+            lat = act_lat if act_lat is not None and act_lng is not None else r["photo_lat"]
+            lng = act_lng if act_lat is not None and act_lng is not None else r["photo_lng"]
+            place_label = self._match_place_label(lat, lng, exact_places, point_places)
+            city = self._city_from_label(place_label)
+            if search_q:
+                haystack = " ".join(
+                    s for s in (city, r["activity_name"], r["caption"]) if s
+                ).lower()
+                if search_q not in haystack:
+                    continue
+            taken_at = r["activity_date_local"] or r["created_at_local"]
+            items.append(
+                {
+                    "unique_id": r["unique_id"],
+                    "activity_id": r["activity_id"],
+                    "activity_name": r["activity_name"],
+                    "sport": r["sport"],
+                    "caption": r["caption"],
+                    "taken_at_local": taken_at,
+                    "day_key": taken_at[:10] if taken_at and len(taken_at) >= 10 else "unknown",
+                    "is_primary": bool(r["is_primary"]),
+                    "city": city,
+                    "lat": lat,
+                    "lng": lng,
+                    "distance": r["distance"],
+                    "moving_time": r["moving_time"],
+                    "thumb_url": f"/api/photos/thumb/{r['unique_id']}",
+                    "url": f"/api/photos/file/{r['unique_id']}",
+                }
+            )
+
+        pending_activities = self.conn.execute(
+            """
+            SELECT COUNT(*) FROM activities
+            WHERE COALESCE(total_photo_count, 0) > 0 AND photos_synced_at IS NULL
+            """
+        ).fetchone()[0]
+
+        return {
+            "total": len(items),
+            "pending_activities": pending_activities,
+            "available_sports": available_sports,
+            "available_years": available_years,
+            "items": items,
+        }
+
     def get_stats(self) -> dict[str, Any]:
         row = self.conn.execute(
             """
@@ -818,6 +1194,12 @@ class Storage:
 
         laps_count = self.conn.execute("SELECT COUNT(*) FROM laps").fetchone()[0]
         gear_count = self.conn.execute("SELECT COUNT(*) FROM gear").fetchone()[0]
+        photos_count = self.conn.execute(
+            "SELECT COUNT(*) FROM activity_photos WHERE local_path IS NOT NULL"
+        ).fetchone()[0]
+        activities_with_photos = self.conn.execute(
+            "SELECT COUNT(*) FROM activities WHERE COALESCE(total_photo_count, 0) > 0"
+        ).fetchone()[0]
 
         db_bytes = self.db_path.stat().st_size if self.db_path.exists() else 0
         resolved_streams = self.streams_dir.resolve()
@@ -831,6 +1213,18 @@ class Storage:
             )
             _PARQUET_SIZE_CACHE[resolved_streams] = (now_mono, parquet_bytes)
 
+        resolved_photos = self.photos_dir.resolve()
+        cached_ph = _PHOTOS_SIZE_CACHE.get(resolved_photos)
+        if cached_ph is not None and (now_mono - cached_ph[0]) < 15.0:
+            photos_bytes = cached_ph[1]
+        else:
+            photos_bytes = (
+                sum(p.stat().st_size for p in self.photos_dir.rglob("*") if p.is_file())
+                if self.photos_dir.exists()
+                else 0
+            )
+            _PHOTOS_SIZE_CACHE[resolved_photos] = (now_mono, photos_bytes)
+
         return {
             "total_activities": row["total_activities"] or 0,
             "details_synced": row["details_synced"] or 0,
@@ -841,9 +1235,12 @@ class Storage:
             "newest_activity": row["newest_activity"],
             "laps_count": laps_count,
             "gear_count": gear_count,
+            "photos_count": photos_count,
+            "activities_with_photos": activities_with_photos,
             "top_sports": [(r["sport"], r["cnt"]) for r in sports],
             "db_bytes": db_bytes,
             "parquet_bytes": parquet_bytes,
+            "photos_bytes": photos_bytes,
         }
 
     def get_overview_analytics(
