@@ -21,6 +21,8 @@ htmlcov/
 dist/
 build/
 *.egg-info/
+*.flatpak
+.flatpak-builder/
 
 # OS
 .DS_Store

@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import shutil
+import subprocess
+import threading
 import time
 import urllib.parse
 import webbrowser
@@ -140,10 +143,32 @@ def ensure_valid_tokens(settings: Settings, force_refresh: bool = False) -> Toke
     return tokens
 
 
+class _ReusableHTTPServer(HTTPServer):
+    allow_reuse_address = True
+
+
+def _open_url_in_browser(url: str) -> None:
+    xdg = shutil.which("xdg-open")
+    if xdg:
+        try:
+            subprocess.Popen(
+                [xdg, url],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return
+        except OSError:
+            pass
+    webbrowser.open(url)
+
+
 def run_local_oauth_flow(
     settings: Settings,
     open_browser: bool = True,
     state: str | None = None,
+    *,
+    timeout_seconds: float = 180.0,
+    stop_event: threading.Event | None = None,
 ) -> tuple[str, TokenData]:
     """Start a temporary localhost callback server and complete Strava OAuth2."""
     client_id, _ = settings.require_credentials()
@@ -171,7 +196,7 @@ def run_local_oauth_flow(
                 result["code"] = qs["code"][0]
                 body = (
                     "<h1>PeakPulse Authorized!</h1>"
-                    "<p>OAuth tokens have been saved locally. You can close this window.</p>"
+                    "<p>OAuth tokens have been saved locally. You can close this window and return to PeakPulse.</p>"
                 )
                 status = 200
             else:
@@ -187,11 +212,17 @@ def run_local_oauth_flow(
         def log_message(self, format: str, *args: object) -> None:
             return
 
-    server = HTTPServer(("127.0.0.1", settings.oauth_port), CallbackHandler)
+    server = _ReusableHTTPServer(("127.0.0.1", settings.oauth_port), CallbackHandler)
+    server.timeout = 1.0
+    deadline = time.monotonic() + max(5.0, timeout_seconds)
     try:
         if open_browser:
-            webbrowser.open(auth_url)
+            _open_url_in_browser(auth_url)
         while result["code"] is None and result["error"] is None:
+            if stop_event is not None and stop_event.is_set():
+                raise RuntimeError("Strava authorization cancelled.")
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Strava authorization timed out. Please try again.")
             server.handle_request()
     finally:
         server.server_close()

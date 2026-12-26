@@ -6,6 +6,42 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from peakpulse.secrets_store import SecretsStore
+
+
+def is_flatpak() -> bool:
+    return bool(os.getenv("FLATPAK_ID"))
+
+
+def _default_data_and_config_dirs(data_dir: Path | None = None) -> tuple[Path, Path]:
+    if data_dir is not None:
+        resolved = data_dir.resolve()
+        return resolved, resolved
+
+    env_data = os.getenv("PEAKPULSE_DATA_DIR") or os.getenv("STRAVA_DATA_DIR")
+    env_config = os.getenv("PEAKPULSE_CONFIG_DIR")
+
+    if env_data:
+        resolved_data = Path(env_data).resolve()
+    elif is_flatpak():
+        xdg_data = Path(os.getenv("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+        resolved_data = (xdg_data / "peakpulse").resolve()
+    elif (Path.cwd() / "data").exists() or (Path.cwd() / ".env").exists() or (Path.cwd() / "pyproject.toml").exists():
+        resolved_data = Path("data").resolve()
+    else:
+        xdg_data = Path(os.getenv("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+        resolved_data = (xdg_data / "peakpulse").resolve()
+
+    if env_config:
+        resolved_config = Path(env_config).resolve()
+    elif is_flatpak():
+        xdg_config = Path(os.getenv("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+        resolved_config = (xdg_config / "peakpulse").resolve()
+    else:
+        resolved_config = resolved_data
+
+    return resolved_data, resolved_config
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -16,6 +52,11 @@ class Settings:
     gemini_api_key: str | None = None
     openai_api_key: str | None = None
     anthropic_api_key: str | None = None
+    config_dir: Path | None = None
+
+    @property
+    def effective_config_dir(self) -> Path:
+        return self.config_dir or self.data_dir
 
     @property
     def db_path(self) -> Path:
@@ -36,28 +77,33 @@ class Settings:
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.streams_dir.mkdir(parents=True, exist_ok=True)
+        self.effective_config_dir.mkdir(parents=True, exist_ok=True)
 
     def require_credentials(self) -> tuple[str, str]:
         if not self.client_id or not self.client_secret:
             raise RuntimeError(
-                "Missing Strava credentials. Copy .env.example to .env and "
-                "set STRAVA_CLIENT_ID and STRAVA_CLIENT_SECRET."
+                "Missing Strava credentials. Configure STRAVA_CLIENT_ID and "
+                "STRAVA_CLIENT_SECRET in Settings → Integrations (or in .env)."
             )
         return self.client_id, self.client_secret
 
 
 def load_settings(data_dir: Path | None = None) -> Settings:
     load_dotenv()
-    resolved_dir = data_dir or Path(
-        os.getenv("PEAKPULSE_DATA_DIR") or os.getenv("STRAVA_DATA_DIR") or "data"
-    )
+    resolved_data, resolved_config = _default_data_and_config_dirs(data_dir=data_dir)
+    stored = SecretsStore(resolved_config).load()
+
+    def _pick(key: str) -> str | None:
+        return stored.get(key) or os.getenv(key) or None
+
     port = int(os.getenv("PEAKPULSE_OAUTH_PORT") or os.getenv("STRAVA_OAUTH_PORT") or "8000")
     return Settings(
-        client_id=os.getenv("STRAVA_CLIENT_ID") or None,
-        client_secret=os.getenv("STRAVA_CLIENT_SECRET") or None,
-        data_dir=resolved_dir.resolve(),
+        client_id=_pick("STRAVA_CLIENT_ID"),
+        client_secret=_pick("STRAVA_CLIENT_SECRET"),
+        data_dir=resolved_data,
         oauth_port=port,
-        gemini_api_key=os.getenv("GEMINI_API_KEY") or None,
-        openai_api_key=os.getenv("OPENAI_API_KEY") or None,
-        anthropic_api_key=os.getenv("ANTHROPIC_API_KEY") or None,
+        gemini_api_key=_pick("GEMINI_API_KEY"),
+        openai_api_key=_pick("OPENAI_API_KEY"),
+        anthropic_api_key=_pick("ANTHROPIC_API_KEY"),
+        config_dir=resolved_config,
     )

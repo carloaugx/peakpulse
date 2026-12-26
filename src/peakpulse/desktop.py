@@ -117,8 +117,16 @@ def launch_desktop_app(
     try:
         # Expose Linux system GTK/WebKit bindings (python3-gi) inside isolated virtualenvs
         dist_packages = Path("/usr/lib/python3/dist-packages")
-        if dist_packages.is_dir() and str(dist_packages) not in sys.path:
+        if not os.getenv("FLATPAK_ID") and dist_packages.is_dir() and str(dist_packages) not in sys.path:
             sys.path.append(str(dist_packages))
+
+        try:
+            from gi.repository import GLib  # type: ignore[import-untyped]
+
+            GLib.set_prgname(os.getenv("FLATPAK_ID") or "PeakPulse")
+            GLib.set_application_name("PeakPulse")
+        except Exception:
+            pass
 
         import webview  # type: ignore[import-untyped]
 

@@ -1,0 +1,27 @@
+app-id: io.github.carloaugx.PeakPulse
+runtime: org.gnome.Platform
+runtime-version: "51"
+sdk: org.gnome.Sdk
+command: peakpulse-desktop
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --talk-name=org.freedesktop.secrets
+  - --env=PYTHONPATH=/app/lib/python3.14/site-packages
+
+modules:
+  - name: peakpulse
+    buildsystem: simple
+    build-commands:
+      - pip3 install --verbose --exists-action=i --no-index --find-links="file://${PWD}/wheels" --prefix=/app --no-build-isolation peakpulse
+      - install -Dm755 packaging/flatpak/peakpulse-desktop /app/bin/peakpulse-desktop
+      - install -Dm644 packaging/flatpak/io.github.carloaugx.PeakPulse.desktop /app/share/applications/io.github.carloaugx.PeakPulse.desktop
+      - install -Dm644 packaging/flatpak/io.github.carloaugx.PeakPulse.metainfo.xml /app/share/metainfo/io.github.carloaugx.PeakPulse.metainfo.xml
+      - install -Dm644 assets/icon.svg /app/share/icons/hicolor/scalable/apps/io.github.carloaugx.PeakPulse.svg
+      - python3 -c "from PIL import Image; Image.open('assets/icon.png').convert('RGBA').resize((512, 512), Image.Resampling.LANCZOS).save('/app/share/icons/hicolor/512x512/apps/io.github.carloaugx.PeakPulse.png', 'PNG')"
+    sources:
+      - type: dir
+        path: ../..

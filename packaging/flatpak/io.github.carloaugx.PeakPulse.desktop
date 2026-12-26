@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=PeakPulse
+GenericName=Sports Analytics Dashboard
+Comment=Local-first Strava analytics dashboard, incremental sync, and AI coach
+Exec=peakpulse-desktop
+Icon=io.github.carloaugx.PeakPulse
+Terminal=false
+Categories=Sports;Utility;
+StartupWMClass=io.github.carloaugx.PeakPulse
+StartupNotify=true

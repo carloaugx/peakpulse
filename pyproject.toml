@@ -1,10 +1,11 @@
 [project]
 name = "peakpulse"
-version = "0.7.0"
+version = "0.8.0"
 description = "PeakPulse — Local incremental sync and analytics desktop app for Strava data (SQLite + Parquet)."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "cryptography>=44.0.0",
     "fastapi>=0.115.0",
     "httpx>=0.28.1",
     "pillow>=13.0.0",

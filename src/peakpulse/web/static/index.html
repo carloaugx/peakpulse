@@ -5,11 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>PeakPulse</title>
   <link rel="icon" type="image/png" href="/assets/icon.png" />
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=13" />
-  <script src="https://cdn.jsdelivr.net/npm/echarts@5.6.0/dist/echarts.min.js"></script>
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script src="https://unpkg.com/leaflet.heat@0.2.0/dist/leaflet-heat.js"></script>
+  <link rel="stylesheet" href="/static/vendor/leaflet.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=15" />
+  <script src="/static/vendor/echarts.min.js"></script>
+  <script src="/static/vendor/leaflet.js"></script>
+  <script src="/static/vendor/leaflet-heat.js"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -922,6 +922,152 @@
         <div class="settings-stack">
           <div class="card settings-card">
             <div class="card-header">
+              <h2>Integrations &amp; API Keys</h2>
+              <div class="int-header-badges">
+                <span id="int-storage-badge" class="badge badge-idle">Checking...</span>
+                <span id="int-saved-pill" class="settings-saved-pill hidden">Saved</span>
+              </div>
+            </div>
+
+            <!-- Strava API (compact collapsible row) -->
+            <div class="integrations-section">
+              <div class="int-collapse-head">
+                <div class="int-collapse-summary">
+                  <span class="setting-title">Strava API</span>
+                  <span id="int-strava-status" class="badge badge-idle">Not connected</span>
+                </div>
+                <button type="button" id="btn-toggle-strava-panel" class="effort-expand-btn" aria-expanded="false">
+                  Edit &#9662;
+                </button>
+              </div>
+
+              <div id="int-strava-body" class="int-collapse-body hidden">
+                <div class="setting-desc">
+                  Create a personal app on Strava API Settings with Authorization Callback Domain set to <code>localhost</code>.
+                </div>
+
+                <div class="integrations-grid">
+                  <label class="int-field">
+                    <span>Client ID</span>
+                    <input
+                      type="text"
+                      id="int-strava-id"
+                      class="search-input int-input"
+                      autocomplete="off"
+                      placeholder="e.g. 123456"
+                    />
+                  </label>
+                  <label class="int-field">
+                    <span>Client Secret <span id="int-strava-secret-hint" class="muted"></span></span>
+                    <input
+                      type="password"
+                      id="int-strava-secret"
+                      class="search-input int-input"
+                      autocomplete="new-password"
+                      placeholder="Enter Client Secret"
+                    />
+                  </label>
+                </div>
+
+                <div class="int-actions-row">
+                  <button type="button" id="btn-int-save-strava" class="btn btn-secondary btn-sm">
+                    Save Credentials
+                  </button>
+                  <button type="button" id="btn-int-connect-strava" class="btn btn-primary btn-sm">
+                    Connect Strava
+                  </button>
+                  <button type="button" id="btn-int-cancel-strava" class="btn btn-secondary btn-sm hidden">
+                    Cancel Auth
+                  </button>
+                  <button type="button" id="btn-int-disconnect-strava" class="btn btn-danger btn-sm hidden">
+                    Disconnect
+                  </button>
+                </div>
+                <div id="int-strava-msg" class="int-msg hidden"></div>
+              </div>
+            </div>
+
+            <!-- AI Coach API Keys (compact collapsible row) -->
+            <div class="integrations-section">
+              <div class="int-collapse-head">
+                <div class="int-collapse-summary">
+                  <span class="setting-title">AI Coach API Keys</span>
+                  <span id="int-ai-summary" class="badge badge-idle">Not set</span>
+                </div>
+                <button type="button" id="btn-toggle-ai-panel" class="effort-expand-btn" aria-expanded="false">
+                  Edit &#9662;
+                </button>
+              </div>
+
+              <div id="int-ai-body" class="int-collapse-body hidden">
+                <div class="setting-desc">
+                  Optional cloud providers for Insights. Keys are encrypted and never displayed again after saving.
+                </div>
+
+                <div class="int-ai-list">
+                  <div class="int-ai-row">
+                    <div class="int-ai-meta">
+                      <span class="int-ai-name">Google Gemini</span>
+                      <span id="int-gemini-badge" class="badge badge-idle">Not set</span>
+                    </div>
+                    <div class="int-ai-controls">
+                      <input
+                        type="password"
+                        id="int-gemini-key"
+                        class="search-input int-input"
+                        autocomplete="new-password"
+                        placeholder="GEMINI_API_KEY"
+                      />
+                      <button type="button" id="btn-clear-gemini" class="btn btn-secondary btn-sm hidden">Clear</button>
+                    </div>
+                  </div>
+
+                  <div class="int-ai-row">
+                    <div class="int-ai-meta">
+                      <span class="int-ai-name">OpenAI</span>
+                      <span id="int-openai-badge" class="badge badge-idle">Not set</span>
+                    </div>
+                    <div class="int-ai-controls">
+                      <input
+                        type="password"
+                        id="int-openai-key"
+                        class="search-input int-input"
+                        autocomplete="new-password"
+                        placeholder="OPENAI_API_KEY"
+                      />
+                      <button type="button" id="btn-clear-openai" class="btn btn-secondary btn-sm hidden">Clear</button>
+                    </div>
+                  </div>
+
+                  <div class="int-ai-row">
+                    <div class="int-ai-meta">
+                      <span class="int-ai-name">Anthropic Claude</span>
+                      <span id="int-anthropic-badge" class="badge badge-idle">Not set</span>
+                    </div>
+                    <div class="int-ai-controls">
+                      <input
+                        type="password"
+                        id="int-anthropic-key"
+                        class="search-input int-input"
+                        autocomplete="new-password"
+                        placeholder="ANTHROPIC_API_KEY"
+                      />
+                      <button type="button" id="btn-clear-anthropic" class="btn btn-secondary btn-sm hidden">Clear</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="int-actions-row">
+                  <button type="button" id="btn-int-save-ai" class="btn btn-secondary btn-sm">
+                    Save AI Keys
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card settings-card">
+            <div class="card-header">
               <h2>Appearance and Units</h2>
               <span id="settings-saved-pill" class="settings-saved-pill hidden">Saved</span>
             </div>
@@ -1027,6 +1173,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=21"></script>
+  <script src="/static/app.js?v=23"></script>
 </body>
 </html>

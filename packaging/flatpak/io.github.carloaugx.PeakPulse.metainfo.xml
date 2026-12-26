@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.carloaugx.PeakPulse</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>PeakPulse</name>
+  <summary>Local-first Strava analytics dashboard and incremental sync</summary>
+  <description>
+    <p>
+      PeakPulse is a fast, local-first Linux desktop application to keep a complete,
+      queryable local archive of your Strava training history using SQLite and
+      ZSTD-compressed Apache Parquet telemetry streams.
+    </p>
+    <p>
+      Explore monthly progress, multi-year trends, heart rate zones, interactive GPS
+      heatmaps, personal records, activity photo galleries, and optional AI Coach insights
+      with encrypted API key storage via your system keyring.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.carloaugx.PeakPulse.desktop</launchable>
+  <url type="homepage">https://github.com/carloaugx/peakpulse</url>
+  <developer id="io.github.carloaugx">
+    <name>Carlo</name>
+  </developer>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.8.0" date="2026-12-27">
+      <description>
+        <p>Self-contained Linux Flatpak package, encrypted Integrations &amp; API Keys in Settings (OS Keyring AES-256-GCM) with in-app Strava OAuth2, offline-bundled frontend libraries, and compact collapsible settings UI.</p>
+      </description>
+    </release>
+  </releases>
+</component>

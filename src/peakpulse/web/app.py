@@ -3,12 +3,15 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
+import secrets
 import shutil
 import subprocess
 import threading
 import time
 import urllib.parse
 import webbrowser
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -20,13 +23,15 @@ from fastapi.staticfiles import StaticFiles
 import httpx
 from pydantic import BaseModel, Field
 
-from peakpulse.auth import load_tokens
+from peakpulse.auth import build_authorize_url, load_tokens, run_local_oauth_flow
 from peakpulse.coach import CoachError, generate_coach_insight, list_providers
 from peakpulse.config import Settings, load_settings
+from peakpulse.secrets_store import SecretsStore, mask_secret
 from peakpulse.storage import Storage
 from peakpulse.sync_manager import SyncManager
 
 STATIC_DIR = Path(__file__).parent / "static"
+PACKAGED_ASSETS_DIR = STATIC_DIR / "assets"
 REPO_ASSETS_DIR = Path(__file__).resolve().parents[3] / "assets"
 GITHUB_REPO_URL = "https://github.com/carloaugx/peakpulse"
 
@@ -51,6 +56,14 @@ class AppSettingsRequest(BaseModel):
     insights_enabled: Optional[bool] = None
     default_sport: Optional[str] = Field(default=None, max_length=80)
     coach_language: Optional[Literal["it", "en"]] = None
+
+
+class IntegrationsUpdateRequest(BaseModel):
+    strava_client_id: Optional[str] = Field(default=None, max_length=120)
+    strava_client_secret: Optional[str] = Field(default=None, max_length=256)
+    gemini_api_key: Optional[str] = Field(default=None, max_length=256)
+    openai_api_key: Optional[str] = Field(default=None, max_length=256)
+    anthropic_api_key: Optional[str] = Field(default=None, max_length=256)
 
 
 _SYSTEM_THEME_CACHE: tuple[float, Literal["light", "dark"] | None] | None = None
@@ -116,17 +129,49 @@ class GenerateInsightRequest(BaseModel):
     goal: Optional[str] = Field(default=None, max_length=600)
 
 
+_NON_COMUNE_RE = re.compile(
+    r"^(?:"
+    r"unione\b|"
+    r"comunit[àa]\b|"
+    r"(?:libero\s+)?consorzio\b|"
+    r"citt[àa]\s+metropolitana\b|"
+    r"provinc(?:ia|e)\b|"
+    r"comprensorio\b|"
+    r"communaut[ée]\b|"
+    r"verwaltungsgemeinschaft\b|"
+    r"samtgemeinde\b|"
+    r"verbandsgemeinde\b|"
+    r"comarca\b|"
+    r"mancomunidad\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_non_comune(value: Any) -> bool:
+    return isinstance(value, str) and bool(_NON_COMUNE_RE.match(value.strip()))
+
+
+def _extract_primary_locality(addr: dict[str, Any]) -> str | None:
+    """Return a real city/town/municipality/village name, skipping inter-municipal unions."""
+    for key in ("city", "town", "municipality", "village"):
+        val = addr.get(key)
+        if isinstance(val, str) and val.strip() and not _is_non_comune(val):
+            return val.strip()
+    return None
+
+
 def _format_nominatim_label(payload: dict[str, Any]) -> str | None:
     addr = payload.get("address") or {}
-    locality = (
-        addr.get("city")
-        or addr.get("town")
-        or addr.get("village")
-        or addr.get("municipality")
-        or addr.get("hamlet")
-        or addr.get("suburb")
-        or addr.get("county")
-    )
+    # Prefer municipality/town/city (comune) over village/hamlet/suburb (frazione),
+    # while ignoring inter-municipal groups (e.g. Unione dei Comuni, Comunità Montana).
+    locality = _extract_primary_locality(addr)
+    if not locality:
+        for key in ("county", "hamlet", "suburb"):
+            val = addr.get(key)
+            if isinstance(val, str) and val.strip() and not _is_non_comune(val):
+                locality = val.strip()
+                break
     region = addr.get("state") or addr.get("province") or addr.get("region")
     country = addr.get("country")
     parts = [p for p in (locality, region) if p]
@@ -142,6 +187,12 @@ def _format_nominatim_label(payload: dict[str, Any]) -> str | None:
     if isinstance(display, str) and display.strip():
         return ", ".join(s.strip() for s in display.split(",")[:2])
     return None
+
+
+def _needs_finer_nominatim_zoom(payload: dict[str, Any]) -> bool:
+    """Return True if a zoom=10 response only found a country/union instead of a real comune."""
+    addr = payload.get("address") or {}
+    return _extract_primary_locality(addr) is None
 
 
 def _get_auth_status(settings: Settings) -> dict[str, Any]:
@@ -167,9 +218,43 @@ def _get_auth_status(settings: Settings) -> dict[str, Any]:
 
 
 def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = True) -> FastAPI:
-    resolved_settings = settings or load_settings()
-    resolved_settings.ensure_dirs()
-    sync_manager = SyncManager(resolved_settings)
+    base_settings = settings or load_settings()
+    base_settings.ensure_dirs()
+    secrets_store = SecretsStore(base_settings.effective_config_dir)
+    settings_lock = threading.Lock()
+    settings_ref: list[Settings] = [base_settings]
+    sync_manager = SyncManager(base_settings)
+
+    oauth_lock = threading.Lock()
+    oauth_state: dict[str, Any] = {
+        "running": False,
+        "error": None,
+        "authorize_url": None,
+        "stop_event": None,
+    }
+
+    def _current_settings() -> Settings:
+        with settings_lock:
+            return settings_ref[0]
+
+    def _reload_settings_from_store() -> Settings:
+        stored = secrets_store.load()
+        with settings_lock:
+            updated = replace(
+                base_settings,
+                client_id=stored.get("STRAVA_CLIENT_ID") or base_settings.client_id,
+                client_secret=stored.get("STRAVA_CLIENT_SECRET") or base_settings.client_secret,
+                gemini_api_key=stored.get("GEMINI_API_KEY") or base_settings.gemini_api_key,
+                openai_api_key=stored.get("OPENAI_API_KEY") or base_settings.openai_api_key,
+                anthropic_api_key=stored.get("ANTHROPIC_API_KEY") or base_settings.anthropic_api_key,
+            )
+            settings_ref[0] = updated
+            sync_manager.settings = updated
+            return updated
+
+    # Merge any secrets stored in the encrypted store on startup (preserving explicit base_settings fallback)
+    _reload_settings_from_store()
+    resolved_settings = _current_settings()
 
     def _get_app_settings(storage: Storage) -> dict[str, Any]:
         auto_sync = storage.get_sync_state("auto_sync_on_startup") != "false"
@@ -220,14 +305,14 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
 
         threading.Thread(target=_delayed_startup_sync, name="peakpulse-autosync", daemon=True).start()
 
-    app = FastAPI(title="PeakPulse", version="0.7.0", docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title="PeakPulse", version="0.8.0", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(
         TrustedHostMiddleware,
         allowed_hosts=["127.0.0.1", "localhost", "testserver"],
     )
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     nominatim_client = httpx.Client(
-        headers={"User-Agent": "PeakPulse/0.7 (local personal sports analytics app)"},
+        headers={"User-Agent": "PeakPulse/0.8 (local personal sports analytics app)"},
         timeout=8.0,
     )
 
@@ -256,9 +341,15 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
     def index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 
+    def _resolve_asset(filename: str) -> Path:
+        packaged = PACKAGED_ASSETS_DIR / filename
+        if packaged.exists():
+            return packaged
+        return REPO_ASSETS_DIR / filename
+
     @app.get("/assets/icon.png")
     def icon_png() -> FileResponse:
-        icon_path = REPO_ASSETS_DIR / "icon.png"
+        icon_path = _resolve_asset("icon.png")
         if not icon_path.exists():
             raise HTTPException(status_code=404, detail="Icon not found")
         return FileResponse(
@@ -269,7 +360,7 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
 
     @app.get("/assets/icon.svg")
     def icon_svg() -> FileResponse:
-        icon_path = REPO_ASSETS_DIR / "icon.svg"
+        icon_path = _resolve_asset("icon.svg")
         if not icon_path.exists():
             raise HTTPException(status_code=404, detail="Icon not found")
         return FileResponse(
@@ -321,7 +412,7 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
                 )
         return {
             "context": context,
-            "providers": list_providers(resolved_settings, fetch_live=True),
+            "providers": list_providers(_current_settings(), fetch_live=True),
             "history": history,
             "new_activities_since_latest": new_since_latest,
         }
@@ -348,7 +439,7 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
         effective_goal = req.goal if req.goal is not None else context["goal"]
         try:
             result = generate_coach_insight(
-                settings=resolved_settings,
+                settings=_current_settings(),
                 context=context,
                 provider=req.provider,
                 model=req.model,
@@ -422,20 +513,79 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
 
         label: str | None = None
         try:
+            # Start at zoom=10 (comune/city level) to avoid frazioni.
             resp = nominatim_client.get(
                 "https://nominatim.openstreetmap.org/reverse",
                 params={
                     "format": "jsonv2",
                     "lat": f"{req.lat:.5f}",
                     "lon": f"{req.lng:.5f}",
-                    "zoom": "14",
+                    "zoom": "10",
                     "addressdetails": "1",
                 },
             )
-            if resp.status_code == 200:
-                label = _format_nominatim_label(resp.json())
+            payload = resp.json() if resp.status_code == 200 else {}
+            if payload:
+                label = _format_nominatim_label(payload)
+
+            if not payload or _needs_finer_nominatim_zoom(payload):
+                addr = payload.get("address") or {}
+                is_offshore = not (
+                    addr.get("state") or addr.get("province") or addr.get("region")
+                )
+                # Offshore points (e.g. sea swims) snap best to shoreline roads/beaches at zoom=18;
+                # land points that hit an Unione/Comunità Montana resolve to the comune at zoom=12/14.
+                fallback_zooms = ("18",) if is_offshore else ("12", "14", "18")
+                for zoom_level in fallback_zooms:
+                    time.sleep(1.05)
+                    fb_resp = nominatim_client.get(
+                        "https://nominatim.openstreetmap.org/reverse",
+                        params={
+                            "format": "jsonv2",
+                            "lat": f"{req.lat:.5f}",
+                            "lon": f"{req.lng:.5f}",
+                            "zoom": zoom_level,
+                            "addressdetails": "1",
+                        },
+                    )
+                    if fb_resp.status_code != 200:
+                        continue
+                    fb_payload = fb_resp.json()
+                    fb_addr = fb_payload.get("address") or {}
+                    # If offshore snapped to a village/frazione node without city/town/municipality,
+                    # re-query zoom=10 at the snapped land coordinates to get the parent comune.
+                    if (
+                        is_offshore
+                        and not any(
+                            fb_addr.get(k) and not _is_non_comune(fb_addr.get(k))
+                            for k in ("city", "town", "municipality")
+                        )
+                        and fb_payload.get("lat")
+                        and fb_payload.get("lon")
+                    ):
+                        time.sleep(1.05)
+                        land_resp = nominatim_client.get(
+                            "https://nominatim.openstreetmap.org/reverse",
+                            params={
+                                "format": "jsonv2",
+                                "lat": str(fb_payload["lat"]),
+                                "lon": str(fb_payload["lon"]),
+                                "zoom": "10",
+                                "addressdetails": "1",
+                            },
+                        )
+                        if land_resp.status_code == 200:
+                            land_payload = land_resp.json()
+                            if not _needs_finer_nominatim_zoom(land_payload):
+                                fb_payload = land_payload
+
+                    candidate = _format_nominatim_label(fb_payload)
+                    if candidate:
+                        label = candidate
+                    if not _needs_finer_nominatim_zoom(fb_payload):
+                        break
         except Exception:
-            label = None
+            pass
 
         if label:
             with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
@@ -529,10 +679,144 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
         return {
             "archive": stats,
             "data_dir": str(resolved_settings.data_dir),
-            "auth": _get_auth_status(resolved_settings),
+            "auth": _get_auth_status(_current_settings()),
             "sync": sync_manager.get_snapshot(),
             "settings": app_settings,
         }
+
+    def _build_integrations_payload() -> dict[str, Any]:
+        cur = _current_settings()
+        stored = secrets_store.load()
+        auth = _get_auth_status(cur)
+        mode = secrets_store.storage_mode
+
+        def _key_status(env_key: str, current_val: str | None, *, public_id: bool = False) -> dict[str, Any]:
+            if env_key in stored:
+                source = mode
+            elif current_val:
+                source = "env"
+            else:
+                source = "none"
+            return {
+                "configured": bool(current_val),
+                "hint": mask_secret(current_val, public_id=public_id),
+                "source": source,
+            }
+
+        with oauth_lock:
+            oauth_running = bool(oauth_state["running"])
+            oauth_error = oauth_state["error"]
+            oauth_url = oauth_state["authorize_url"]
+
+        return {
+            "storage_mode": mode,
+            "strava": {
+                "client_id": _key_status("STRAVA_CLIENT_ID", cur.client_id, public_id=True),
+                "client_secret": _key_status("STRAVA_CLIENT_SECRET", cur.client_secret, public_id=False),
+                "oauth_port": cur.oauth_port,
+                "authenticated": auth["authenticated"],
+                "has_credentials": auth["has_credentials"],
+                "athlete_id": auth["athlete_id"],
+                "athlete_name": auth["athlete_name"],
+                "expires_at": auth["expires_at"],
+                "oauth_in_progress": oauth_running,
+                "oauth_error": oauth_error,
+                "authorize_url": oauth_url if oauth_running else None,
+            },
+            "ai": {
+                "gemini": _key_status("GEMINI_API_KEY", cur.gemini_api_key),
+                "openai": _key_status("OPENAI_API_KEY", cur.openai_api_key),
+                "anthropic": _key_status("ANTHROPIC_API_KEY", cur.anthropic_api_key),
+            },
+        }
+
+    @app.get("/api/integrations")
+    def api_get_integrations() -> dict[str, Any]:
+        return _build_integrations_payload()
+
+    @app.post("/api/integrations")
+    def api_update_integrations(req: IntegrationsUpdateRequest) -> dict[str, Any]:
+        updates: dict[str, str | None] = {}
+        if req.strava_client_id is not None:
+            updates["STRAVA_CLIENT_ID"] = req.strava_client_id
+        if req.strava_client_secret is not None:
+            updates["STRAVA_CLIENT_SECRET"] = req.strava_client_secret
+        if req.gemini_api_key is not None:
+            updates["GEMINI_API_KEY"] = req.gemini_api_key
+        if req.openai_api_key is not None:
+            updates["OPENAI_API_KEY"] = req.openai_api_key
+        if req.anthropic_api_key is not None:
+            updates["ANTHROPIC_API_KEY"] = req.anthropic_api_key
+
+        if updates:
+            secrets_store.save(updates)
+            _reload_settings_from_store()
+
+        return {"ok": True, **_build_integrations_payload()}
+
+    @app.post("/api/integrations/strava/connect")
+    def api_strava_connect() -> dict[str, Any]:
+        cur = _current_settings()
+        try:
+            client_id, _ = cur.require_credentials()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        with oauth_lock:
+            if oauth_state["running"]:
+                return {
+                    "ok": True,
+                    "authorize_url": oauth_state["authorize_url"],
+                    "already_running": True,
+                }
+            stop_ev = threading.Event()
+            oauth_token_state = secrets.token_urlsafe(24)
+            auth_url = build_authorize_url(client_id, cur.oauth_port, state=oauth_token_state)
+            oauth_state["running"] = True
+            oauth_state["error"] = None
+            oauth_state["authorize_url"] = auth_url
+            oauth_state["stop_event"] = stop_ev
+
+        def _worker() -> None:
+            try:
+                run_local_oauth_flow(
+                    cur,
+                    open_browser=True,
+                    state=oauth_token_state,
+                    timeout_seconds=180.0,
+                    stop_event=stop_ev,
+                )
+                with oauth_lock:
+                    oauth_state["error"] = None
+            except Exception as exc:
+                with oauth_lock:
+                    oauth_state["error"] = str(exc)
+            finally:
+                with oauth_lock:
+                    oauth_state["running"] = False
+                    oauth_state["authorize_url"] = None
+                    oauth_state["stop_event"] = None
+
+        threading.Thread(target=_worker, name="peakpulse-oauth", daemon=True).start()
+        return {"ok": True, "authorize_url": auth_url}
+
+    @app.post("/api/integrations/strava/cancel")
+    def api_strava_cancel() -> dict[str, Any]:
+        with oauth_lock:
+            ev = oauth_state.get("stop_event")
+            if ev is not None:
+                ev.set()
+        return {"ok": True}
+
+    @app.post("/api/integrations/strava/disconnect")
+    def api_strava_disconnect() -> dict[str, Any]:
+        cur = _current_settings()
+        if cur.tokens_path.exists():
+            try:
+                cur.tokens_path.unlink()
+            except OSError as exc:
+                raise HTTPException(status_code=500, detail=f"Could not remove tokens: {exc}") from exc
+        return {"ok": True, **_build_integrations_payload()}
 
     @app.get("/api/settings")
     def api_get_settings() -> dict[str, Any]:
@@ -621,7 +905,7 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
                         cached_settings = _get_app_settings(storage)
                 payload = {
                     "archive": cached_stats,
-                    "auth": _get_auth_status(resolved_settings),
+                    "auth": _get_auth_status(_current_settings()),
                     "sync": snap,
                     "settings": cached_settings,
                 }

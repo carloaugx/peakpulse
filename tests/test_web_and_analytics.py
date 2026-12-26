@@ -246,3 +246,246 @@ def test_web_api_overview_activities_streams_and_status(tmp_path: Path) -> None:
     assert file_resp.content == full_jpeg_bytes
     assert client.get("/api/photos/file/does-not-exist").status_code == 404
     assert client.get("/api/photos/thumb/does-not-exist").status_code == 404
+
+
+def test_map_merges_same_locality_across_activity_types(tmp_path: Path) -> None:
+    """Activities of different types in the same locality (>5 km apart) merge into one place."""
+    settings = Settings(client_id="cid", client_secret="csec", data_dir=tmp_path)
+    with Storage(settings.db_path, settings.streams_dir) as storage:
+        # Two activities in Bronte, Sicilia starting ~7.5 km apart (separate 5 km clusters)
+        storage.upsert_activity_summary(
+            {
+                "id": 901,
+                "name": "Bronte Morning Run",
+                "type": "Run",
+                "sport_type": "Run",
+                "start_date": "2025-08-10T07:00:00Z",
+                "start_date_local": "2025-08-10T09:00:00Z",
+                "distance": 12000.0,
+                "moving_time": 3600,
+                "elapsed_time": 3700,
+                "total_elevation_gain": 250.0,
+                "start_latlng": [37.787, 14.841],
+            }
+        )
+        storage.upsert_activity_summary(
+            {
+                "id": 902,
+                "name": "Bronte Trail Hike",
+                "type": "Hike",
+                "sport_type": "Hike",
+                "start_date": "2026-04-12T08:00:00Z",
+                "start_date_local": "2026-04-12T10:00:00Z",
+                "distance": 18000.0,
+                "moving_time": 10800,
+                "elapsed_time": 12000,
+                "total_elevation_gain": 900.0,
+                "start_latlng": [37.855, 14.841],
+            }
+        )
+        # Another activity in a different locality (Pavia, Lombardia)
+        storage.upsert_activity_summary(
+            {
+                "id": 903,
+                "name": "Pavia Ride",
+                "type": "Ride",
+                "sport_type": "Ride",
+                "start_date": "2026-05-01T08:00:00Z",
+                "start_date_local": "2026-05-01T10:00:00Z",
+                "distance": 45000.0,
+                "moving_time": 5400,
+                "elapsed_time": 5600,
+                "total_elevation_gain": 300.0,
+                "start_latlng": [45.198, 9.171],
+            }
+        )
+        storage.set_cached_place_label(37.787, 14.841, "Bronte, Sicilia")
+        storage.set_cached_place_label(37.855, 14.841, "Bronte, Sicilia")
+        storage.set_cached_place_label(45.198, 9.171, "Pavia, Lombardia")
+
+    app = create_app(settings)
+    client = TestClient(app)
+
+    r = client.get("/api/map")
+    assert r.status_code == 200
+    data = r.json()
+
+    assert data["stats"]["gps_activities"] == 3
+    assert data["stats"]["places_count"] == 2
+    assert len(data["places"]) == 2
+
+    bronte = data["places"][0]
+    assert bronte["place_name"] == "Bronte, Sicilia"
+    assert bronte["count"] == 2
+    assert bronte["distance_km"] == 30.0
+    assert bronte["elevation_m"] == 1150.0
+    assert bronte["first_date"] == "2025-08-10"
+    assert bronte["last_date"] == "2026-04-12"
+    assert set(bronte["activity_ids"]) == {901, 902}
+    sports_by_name = {s["sport"]: s for s in bronte["sports"]}
+    assert set(sports_by_name.keys()) == {"Run", "Hike"}
+    assert sports_by_name["Run"]["count"] == 1
+    assert sports_by_name["Run"]["distance_km"] == 12.0
+    assert sports_by_name["Hike"]["count"] == 1
+    assert sports_by_name["Hike"]["distance_km"] == 18.0
+
+    pavia = data["places"][1]
+    assert pavia["place_name"] == "Pavia, Lombardia"
+    assert pavia["count"] == 1
+    assert pavia["activity_ids"] == [903]
+
+
+def test_format_nominatim_label_prefers_municipality_over_frazione() -> None:
+    from peakpulse.web.app import _format_nominatim_label, _needs_finer_nominatim_zoom
+
+    # Frazione tagged as village while parent comune is in municipality
+    assert (
+        _format_nominatim_label(
+            {
+                "address": {
+                    "village": "Dal Pozzo",
+                    "municipality": "Ceriano Laghetto",
+                    "state": "Lombardia",
+                    "country": "Italia",
+                }
+            }
+        )
+        == "Ceriano Laghetto, Lombardia"
+    )
+    # Frazione tagged as hamlet/suburb while parent comune is in town
+    assert (
+        _format_nominatim_label(
+            {
+                "address": {
+                    "hamlet": "Chianchitta",
+                    "town": "Giardini-Naxos",
+                    "state": "Sicilia",
+                    "country": "Italia",
+                }
+            }
+        )
+        == "Giardini-Naxos, Sicilia"
+    )
+    # Small standalone comune tagged only as village still resolves to its name
+    assert (
+        _format_nominatim_label(
+            {
+                "address": {
+                    "village": "Siziano",
+                    "state": "Lombardia",
+                    "country": "Italia",
+                }
+            }
+        )
+        == "Siziano, Lombardia"
+    )
+    # Inter-municipal unions (Unione dei Comuni / Comunità Montana) are skipped in favor of actual comune
+    assert (
+        _format_nominatim_label(
+            {
+                "address": {
+                    "municipality": "Unione dei Comuni I Fontanili",
+                    "village": "Gaggiano",
+                    "state": "Lombardia",
+                    "country": "Italia",
+                }
+            }
+        )
+        == "Gaggiano, Lombardia"
+    )
+    assert (
+        _format_nominatim_label(
+            {
+                "address": {
+                    "municipality": "Comunità Montana Parco Alto Garda Bresciano",
+                    "village": "Limone sul Garda",
+                    "state": "Lombardia",
+                    "country": "Italia",
+                }
+            }
+        )
+        == "Limone sul Garda, Lombardia"
+    )
+    # zoom=10 returning only an inter-municipal union or country-only (offshore swim) triggers finer zoom
+    assert _needs_finer_nominatim_zoom(
+        {"address": {"municipality": "Unione dei Comuni I Fontanili", "state": "Lombardia"}}
+    )
+    assert _needs_finer_nominatim_zoom({"address": {"country": "Italia"}})
+    assert not _needs_finer_nominatim_zoom(
+        {"address": {"town": "Avola", "state": "Sicilia", "country": "Italia"}}
+    )
+
+
+def test_secrets_store_aes_gcm_and_integrations_api(tmp_path: Path, monkeypatch) -> None:
+    from peakpulse.secrets_store import SecretsStore
+
+    # 1. Encrypted AES-256-GCM round-trip with 0600 permissions & no plaintext on disk
+    fake_master = b"0123456789abcdef0123456789abcdef"
+    store = SecretsStore(tmp_path, key_provider=lambda: fake_master)
+    assert store.storage_mode == "keyring_encrypted"
+
+    store.save(
+        {
+            "STRAVA_CLIENT_ID": "998877",
+            "STRAVA_CLIENT_SECRET": "super_secret_strava_value",
+            "GEMINI_API_KEY": "AIzaSySecretKey123456789",
+            "IGNORED_KEY": "should_not_persist",
+        }
+    )
+    assert store.enc_path.exists()
+    assert not store.plain_path.exists()
+    assert stat.S_IMODE(store.enc_path.stat().st_mode) == 0o600
+    raw_disk = store.enc_path.read_text(encoding="utf-8")
+    assert "super_secret_strava_value" not in raw_disk
+    assert "AIzaSySecretKey123456789" not in raw_disk
+
+    loaded = store.load()
+    assert loaded == {
+        "STRAVA_CLIENT_ID": "998877",
+        "STRAVA_CLIENT_SECRET": "super_secret_strava_value",
+        "GEMINI_API_KEY": "AIzaSySecretKey123456789",
+    }
+
+    # Partial clear removes only targeted key
+    store.save({"GEMINI_API_KEY": ""})
+    assert "GEMINI_API_KEY" not in store.load()
+    assert store.load()["STRAVA_CLIENT_SECRET"] == "super_secret_strava_value"
+
+    # 2. Integrations API never leaks raw secrets and reloads live
+    monkeypatch.setenv("PEAKPULSE_DISABLE_KEYRING", "1")
+    api_dir = tmp_path / "api_data"
+    settings = Settings(client_id=None, client_secret=None, data_dir=api_dir)
+    app = create_app(settings, enable_startup_sync=False)
+    client = TestClient(app)
+
+    r0 = client.get("/api/integrations")
+    assert r0.status_code == 200
+    d0 = r0.json()
+    assert d0["storage_mode"] == "file_0600"
+    assert d0["strava"]["has_credentials"] is False
+    assert d0["ai"]["gemini"]["configured"] is False
+
+    r1 = client.post(
+        "/api/integrations",
+        json={
+            "strava_client_id": "123456",
+            "strava_client_secret": "my_strava_secret_9876",
+            "gemini_api_key": "gemini_test_key_abcd",
+        },
+    )
+    assert r1.status_code == 200
+    body_text = r1.text
+    assert "my_strava_secret_9876" not in body_text
+    assert "gemini_test_key_abcd" not in body_text
+    d1 = r1.json()
+    assert d1["strava"]["has_credentials"] is True
+    assert d1["strava"]["client_id"]["hint"] == "123456"
+    assert d1["strava"]["client_secret"]["hint"] == "••••9876"
+    assert d1["ai"]["gemini"]["configured"] is True
+    assert d1["ai"]["gemini"]["hint"] == "••••abcd"
+
+    # Packaged icons & vendored JS assets are served locally (offline-ready)
+    assert client.get("/assets/icon.png").status_code == 200
+    assert client.get("/assets/icon.svg").status_code == 200
+    assert client.get("/static/vendor/echarts.min.js").status_code == 200
+    assert client.get("/static/vendor/leaflet.js").status_code == 200

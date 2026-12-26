@@ -368,10 +368,10 @@ class Storage:
         )
         self.conn.commit()
 
-        # Invalidate older coarse (zoom=10 / 15km) place_cache entries once
-        if self.get_sync_state("place_cache_version") != "2":
+        # Invalidate older place_cache entries once (v5: offshore zoom=18 + parent comune lookup)
+        if self.get_sync_state("place_cache_version") != "5":
             self.conn.execute("DELETE FROM place_cache")
-            self.set_sync_state("place_cache_version", "2")
+            self.set_sync_state("place_cache_version", "5")
 
     def close(self) -> None:
         self.conn.close()
@@ -2017,6 +2017,8 @@ class Storage:
                         "distance_km": dist_km,
                         "elevation_m": elev_m,
                         "sports": {r["sport"]: 1},
+                        "sport_distances": {r["sport"]: dist_km},
+                        "activity_ids": [act_id],
                         "first_date": date_str,
                         "last_date": date_str,
                         "sample_name": r["name"] or "Activity",
@@ -2035,6 +2037,10 @@ class Storage:
                 matched["distance_km"] = round(matched["distance_km"] + dist_km, 1)
                 matched["elevation_m"] = round(matched["elevation_m"] + elev_m, 0)
                 matched["sports"][r["sport"]] = matched["sports"].get(r["sport"], 0) + 1
+                matched["sport_distances"][r["sport"]] = round(
+                    matched["sport_distances"].get(r["sport"], 0.0) + dist_km, 1
+                )
+                matched["activity_ids"].append(act_id)
                 if date_str and (not matched["first_date"] or date_str < matched["first_date"]):
                     matched["first_date"] = date_str
                 if date_str and date_str > matched["last_date"]:
@@ -2044,41 +2050,108 @@ class Storage:
                 matched["min_lng"] = min(matched["min_lng"], s_lng)
                 matched["max_lng"] = max(matched["max_lng"], s_lng)
 
-        clusters.sort(key=lambda c: c["count"], reverse=True)
-        home = clusters[0] if clusters else None
+        clusters.sort(key=lambda c: (c["count"], c["distance_km"]), reverse=True)
 
-        # Load all cached reverse-geocoded place labels in one query
-        cached_labels = {
-            str(r["cell_key"]): str(r["label"])
-            for r in self.conn.execute("SELECT cell_key, label FROM place_cache").fetchall()
-        }
+        # Resolve cached reverse-geocoded place labels for each cluster
+        for cl in clusters:
+            r_lat = round(cl["lat"], 5)
+            r_lng = round(cl["lng"], 5)
+            cl["place_name"] = self._match_place_label(r_lat, r_lng, exact_places, point_places)
+
+        # Merge clusters that resolve to the same locality (e.g., different activity types
+        # starting > 5 km apart within the same municipality/area)
+        merged_clusters: list[dict[str, Any]] = []
+        for cl in clusters:
+            norm_name = cl["place_name"].strip().lower() if cl["place_name"] else None
+            target = None
+            if norm_name:
+                for existing in merged_clusters:
+                    ex_name = (
+                        existing["place_name"].strip().lower()
+                        if existing["place_name"]
+                        else None
+                    )
+                    if (
+                        ex_name == norm_name
+                        and _haversine_km(cl["lat"], cl["lng"], existing["lat"], existing["lng"]) <= 80.0
+                    ):
+                        target = existing
+                        break
+            if target is None:
+                merged_clusters.append(cl)
+            else:
+                target["count"] += cl["count"]
+                target["lat_sum"] += cl["lat_sum"]
+                target["lng_sum"] += cl["lng_sum"]
+                target["lat"] = target["lat_sum"] / target["count"]
+                target["lng"] = target["lng_sum"] / target["count"]
+                target["distance_km"] = round(target["distance_km"] + cl["distance_km"], 1)
+                target["elevation_m"] = round(target["elevation_m"] + cl["elevation_m"], 0)
+                for sp, cnt in cl["sports"].items():
+                    target["sports"][sp] = target["sports"].get(sp, 0) + cnt
+                for sp, d_km in cl["sport_distances"].items():
+                    target["sport_distances"][sp] = round(
+                        target["sport_distances"].get(sp, 0.0) + d_km, 1
+                    )
+                target["activity_ids"].extend(cl["activity_ids"])
+                if cl["first_date"] and (
+                    not target["first_date"] or cl["first_date"] < target["first_date"]
+                ):
+                    target["first_date"] = cl["first_date"]
+                if cl["last_date"] and cl["last_date"] > target["last_date"]:
+                    target["last_date"] = cl["last_date"]
+                target["min_lat"] = min(target["min_lat"], cl["min_lat"])
+                target["max_lat"] = max(target["max_lat"], cl["max_lat"])
+                target["min_lng"] = min(target["min_lng"], cl["min_lng"])
+                target["max_lng"] = max(target["max_lng"], cl["max_lng"])
+
+        merged_clusters.sort(key=lambda c: (c["count"], c["distance_km"]), reverse=True)
+        home = merged_clusters[0] if merged_clusters else None
 
         places = []
         max_from_home = 0.0
-        for idx, cl in enumerate(clusters, start=1):
+        for idx, cl in enumerate(merged_clusters, start=1):
             dist_from_home = (
                 round(_haversine_km(home["lat"], home["lng"], cl["lat"], cl["lng"]), 1)
                 if home
                 else 0.0
             )
             max_from_home = max(max_from_home, dist_from_home)
-            top_sport = max(cl["sports"].items(), key=lambda kv: kv[1])[0]
+            sports_breakdown = [
+                {
+                    "sport": sp,
+                    "count": cnt,
+                    "distance_km": round(cl["sport_distances"].get(sp, 0.0), 1),
+                }
+                for sp, cnt in sorted(
+                    cl["sports"].items(),
+                    key=lambda kv: (-kv[1], -cl["sport_distances"].get(kv[0], 0.0), kv[0]),
+                )
+            ]
+            top_sport = sports_breakdown[0]["sport"]
             last_yr_str = (cl["last_date"] or "")[:4]
             r_lat = round(cl["lat"], 5)
             r_lng = round(cl["lng"], 5)
             cell_key = self.place_cell_key(r_lat, r_lng)
-            cached = cached_labels.get(cell_key)
             places.append(
                 {
                     "rank": idx,
                     "lat": r_lat,
                     "lng": r_lng,
                     "cell_key": cell_key,
-                    "place_name": cached,
+                    "place_name": cl["place_name"],
                     "count": cl["count"],
                     "distance_km": cl["distance_km"],
                     "elevation_m": cl["elevation_m"],
                     "top_sport": top_sport,
+                    "sports": sports_breakdown,
+                    "activity_ids": cl["activity_ids"],
+                    "bounds": [
+                        round(cl["min_lat"], 5),
+                        round(cl["min_lng"], 5),
+                        round(cl["max_lat"], 5),
+                        round(cl["max_lng"], 5),
+                    ],
                     "last_year": int(last_yr_str) if last_yr_str.isdigit() else None,
                     "first_date": cl["first_date"],
                     "last_date": cl["last_date"],

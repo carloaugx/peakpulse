@@ -431,8 +431,270 @@ function applyLoadedSettings(payload, { applySport = false } = {}) {
 }
 
 async function loadSettingsView() {
-  const data = await apiGet("/api/settings");
-  applyLoadedSettings(data);
+  const [cfg, integ] = await Promise.all([
+    apiGet("/api/settings"),
+    apiGet("/api/integrations").catch(() => null),
+  ]);
+  applyLoadedSettings(cfg);
+  if (integ) renderIntegrations(integ);
+}
+
+let integrationsSavedTimer = null;
+let oauthPollTimer = null;
+const intPanelState = { stravaOpen: null, aiOpen: null };
+
+function setIntegrationPanelOpen(panel, open) {
+  const isStrava = panel === "strava";
+  const bodyEl = document.getElementById(isStrava ? "int-strava-body" : "int-ai-body");
+  const btnEl = document.getElementById(isStrava ? "btn-toggle-strava-panel" : "btn-toggle-ai-panel");
+  if (isStrava) intPanelState.stravaOpen = open;
+  else intPanelState.aiOpen = open;
+  if (bodyEl) bodyEl.classList.toggle("hidden", !open);
+  if (btnEl) {
+    btnEl.setAttribute("aria-expanded", open ? "true" : "false");
+    btnEl.innerHTML = open ? "Close &#9652;" : "Edit &#9662;";
+  }
+}
+
+function flashIntegrationsSaved() {
+  const pill = document.getElementById("int-saved-pill");
+  if (!pill) return;
+  pill.classList.remove("hidden");
+  clearTimeout(integrationsSavedTimer);
+  integrationsSavedTimer = setTimeout(() => pill.classList.add("hidden"), 1800);
+}
+
+function setStravaIntegrationMessage(text, tone = "info") {
+  const el = document.getElementById("int-strava-msg");
+  if (!el) return;
+  if (!text) {
+    el.textContent = "";
+    el.className = "int-msg hidden";
+    return;
+  }
+  el.textContent = text;
+  el.className = `int-msg ${tone === "err" ? "int-msg-err" : tone === "ok" ? "int-msg-ok" : ""}`.trim();
+}
+
+function renderIntegrations(data) {
+  if (!data) return;
+  const badge = document.getElementById("int-storage-badge");
+  if (badge) {
+    if (data.storage_mode === "keyring_encrypted") {
+      badge.textContent = "Encrypted (OS Keyring)";
+      badge.className = "badge badge-ok";
+    } else {
+      badge.textContent = "Local 0600";
+      badge.className = "badge badge-cyan";
+    }
+  }
+
+  const st = data.strava || {};
+  const statusEl = document.getElementById("int-strava-status");
+  if (statusEl) {
+    if (st.oauth_in_progress) {
+      statusEl.textContent = "Waiting for browser authorization...";
+      statusEl.className = "badge badge-cyan";
+    } else if (st.authenticated) {
+      const who = st.athlete_name || (st.athlete_id ? `Athlete #${st.athlete_id}` : "Connected");
+      statusEl.textContent = `Connected · ${who}`;
+      statusEl.className = "badge badge-ok";
+    } else if (st.has_credentials) {
+      statusEl.textContent = "Credentials saved · Not authorized";
+      statusEl.className = "badge badge-warn";
+    } else {
+      statusEl.textContent = "Not configured";
+      statusEl.className = "badge badge-idle";
+    }
+  }
+
+  const idInput = document.getElementById("int-strava-id");
+  if (idInput && !idInput.value && st.client_id && st.client_id.hint) {
+    idInput.value = st.client_id.hint;
+  }
+  const secretHint = document.getElementById("int-strava-secret-hint");
+  const secretInput = document.getElementById("int-strava-secret");
+  if (secretHint) {
+    secretHint.textContent = st.client_secret && st.client_secret.configured
+      ? `(saved ${st.client_secret.hint || "••••"})`
+      : "";
+  }
+  if (secretInput) {
+    secretInput.placeholder = st.client_secret && st.client_secret.configured
+      ? "Leave blank to keep saved secret"
+      : "Enter Client Secret";
+  }
+
+  const connectBtn = document.getElementById("btn-int-connect-strava");
+  const cancelBtn = document.getElementById("btn-int-cancel-strava");
+  const disconnectBtn = document.getElementById("btn-int-disconnect-strava");
+  if (connectBtn) {
+    connectBtn.textContent = st.authenticated ? "Reconnect Strava" : "Connect Strava";
+    connectBtn.disabled = Boolean(st.oauth_in_progress) || !st.has_credentials;
+  }
+  if (cancelBtn) cancelBtn.classList.toggle("hidden", !st.oauth_in_progress);
+  if (disconnectBtn) disconnectBtn.classList.toggle("hidden", !st.authenticated || Boolean(st.oauth_in_progress));
+
+  if (st.oauth_error) {
+    setStravaIntegrationMessage(st.oauth_error, "err");
+  } else if (st.oauth_in_progress) {
+    setStravaIntegrationMessage("Browser opened for Strava authorization. Complete approval in your browser to finish.", "info");
+  }
+
+  // Default collapse state: closed once connected, open if not yet connected/in progress
+  if (intPanelState.stravaOpen === null) {
+    setIntegrationPanelOpen("strava", !st.authenticated || Boolean(st.oauth_in_progress));
+  } else if (st.oauth_in_progress) {
+    setIntegrationPanelOpen("strava", true);
+  }
+
+  // Poll while OAuth is in progress
+  if (st.oauth_in_progress) {
+    if (!oauthPollTimer) {
+      oauthPollTimer = setInterval(() => {
+        apiGet("/api/integrations")
+          .then((fresh) => {
+            renderIntegrations(fresh);
+            if (!fresh.strava.oauth_in_progress) {
+              clearInterval(oauthPollTimer);
+              oauthPollTimer = null;
+              if (fresh.strava.authenticated && !fresh.strava.oauth_error) {
+                setStravaIntegrationMessage("Strava connected successfully! You can now start syncing.", "ok");
+                setIntegrationPanelOpen("strava", false);
+                flashIntegrationsSaved();
+                loadStatus().catch(() => {});
+              }
+            }
+          })
+          .catch(() => {});
+      }, 1500);
+    }
+  } else if (oauthPollTimer) {
+    clearInterval(oauthPollTimer);
+    oauthPollTimer = null;
+  }
+
+  // AI providers
+  const ai = data.ai || {};
+  const activeAiNames = [];
+  if (ai.gemini && ai.gemini.configured) activeAiNames.push("Gemini");
+  if (ai.openai && ai.openai.configured) activeAiNames.push("OpenAI");
+  if (ai.anthropic && ai.anthropic.configured) activeAiNames.push("Claude");
+
+  const aiSummaryEl = document.getElementById("int-ai-summary");
+  if (aiSummaryEl) {
+    if (activeAiNames.length > 0) {
+      aiSummaryEl.textContent = `Configured · ${activeAiNames.join(", ")}`;
+      aiSummaryEl.className = "badge badge-ok";
+    } else {
+      aiSummaryEl.textContent = "Optional · Not set";
+      aiSummaryEl.className = "badge badge-idle";
+    }
+  }
+  if (intPanelState.aiOpen === null) {
+    setIntegrationPanelOpen("ai", false);
+  }
+  [
+    ["gemini", "int-gemini-badge", "int-gemini-key", "btn-clear-gemini"],
+    ["openai", "int-openai-badge", "int-openai-key", "btn-clear-openai"],
+    ["anthropic", "int-anthropic-badge", "int-anthropic-key", "btn-clear-anthropic"],
+  ].forEach(([key, badgeId, inputId, clearId]) => {
+    const info = ai[key] || {};
+    const bEl = document.getElementById(badgeId);
+    const inp = document.getElementById(inputId);
+    const clr = document.getElementById(clearId);
+    if (bEl) {
+      if (info.configured) {
+        bEl.textContent = `Configured ${info.hint || ""}`.trim();
+        bEl.className = "badge badge-ok";
+      } else {
+        bEl.textContent = "Not set";
+        bEl.className = "badge badge-idle";
+      }
+    }
+    if (inp) {
+      inp.placeholder = info.configured ? "Leave blank to keep saved key" : `${key.toUpperCase()}_API_KEY`;
+    }
+    if (clr) {
+      clr.classList.toggle("hidden", !info.configured || info.source === "env");
+    }
+  });
+}
+
+async function saveStravaCredentials() {
+  const idVal = (document.getElementById("int-strava-id")?.value || "").trim();
+  const secretVal = (document.getElementById("int-strava-secret")?.value || "").trim();
+  const patch = {};
+  if (idVal) patch.strava_client_id = idVal;
+  if (secretVal) patch.strava_client_secret = secretVal;
+  if (!Object.keys(patch).length) {
+    setStravaIntegrationMessage("Enter Client ID and/or Client Secret before saving.", "err");
+    return;
+  }
+  setStravaIntegrationMessage("");
+  const res = await apiPost("/api/integrations", patch);
+  const secInp = document.getElementById("int-strava-secret");
+  if (secInp) secInp.value = "";
+  renderIntegrations(res);
+  flashIntegrationsSaved();
+  if (res.strava && res.strava.authenticated) {
+    setStravaIntegrationMessage("");
+    setIntegrationPanelOpen("strava", false);
+  } else {
+    setStravaIntegrationMessage("Strava credentials saved securely. Now click Connect Strava.", "ok");
+  }
+  loadStatus().catch(() => {});
+}
+
+async function startStravaOAuth() {
+  // Auto-save any typed credentials before starting OAuth
+  const idVal = (document.getElementById("int-strava-id")?.value || "").trim();
+  const secretVal = (document.getElementById("int-strava-secret")?.value || "").trim();
+  if (idVal || secretVal) {
+    const patch = {};
+    if (idVal) patch.strava_client_id = idVal;
+    if (secretVal) patch.strava_client_secret = secretVal;
+    await apiPost("/api/integrations", patch);
+    const secInp = document.getElementById("int-strava-secret");
+    if (secInp) secInp.value = "";
+  }
+  setStravaIntegrationMessage("Opening browser for Strava authorization...", "info");
+  await apiPost("/api/integrations/strava/connect");
+  const fresh = await apiGet("/api/integrations");
+  renderIntegrations(fresh);
+}
+
+async function saveAiKeys() {
+  const gVal = (document.getElementById("int-gemini-key")?.value || "").trim();
+  const oVal = (document.getElementById("int-openai-key")?.value || "").trim();
+  const aVal = (document.getElementById("int-anthropic-key")?.value || "").trim();
+  const patch = {};
+  if (gVal) patch.gemini_api_key = gVal;
+  if (oVal) patch.openai_api_key = oVal;
+  if (aVal) patch.anthropic_api_key = aVal;
+  if (!Object.keys(patch).length) return;
+  const res = await apiPost("/api/integrations", patch);
+  ["int-gemini-key", "int-openai-key", "int-anthropic-key"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.value = "";
+  });
+  renderIntegrations(res);
+  flashIntegrationsSaved();
+  setIntegrationPanelOpen("ai", false);
+}
+
+async function clearAiKey(provider) {
+  const fieldMap = {
+    gemini: "gemini_api_key",
+    openai: "openai_api_key",
+    anthropic: "anthropic_api_key",
+  };
+  const field = fieldMap[provider];
+  if (!field) return;
+  const res = await apiPost("/api/integrations", { [field]: "" });
+  renderIntegrations(res);
+  flashIntegrationsSaved();
+  setIntegrationPanelOpen("ai", false);
 }
 
 async function persistSettings(patch) {
@@ -1612,8 +1874,10 @@ function renderPlacesLayers(data, autoFocus = false) {
         fillColor: getPlaceMarkerColor(pl),
         fillOpacity: 0.88,
       });
+      const sportsSummary = formatPlaceSportsSummary(pl);
       marker.bindTooltip(
-        `<strong>#${pl.rank} ${escapeHtml(label)}</strong><br/>${pl.count} activities • ${fmtDist(pl.distance_km, 0)}`,
+        `<strong>#${pl.rank} ${escapeHtml(label)}</strong><br/>${pl.count} activities • ${fmtDist(pl.distance_km, 0)}` +
+        (sportsSummary ? `<br/>${escapeHtml(sportsSummary)}` : ""),
         { direction: "top" }
       );
       marker.on("click", () => map.flyTo([pl.lat, pl.lng], 13, { duration: 0.8 }));
@@ -1675,6 +1939,208 @@ function flyToHomeBase() {
   );
 }
 
+function haversineKm(lat1, lng1, lat2, lng2) {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return 6371.0 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+}
+
+function formatPlaceSportsSummary(pl) {
+  const sports = Array.isArray(pl.sports) && pl.sports.length
+    ? pl.sports
+    : pl.top_sport
+      ? [{ sport: pl.top_sport, count: pl.count }]
+      : [];
+  if (!sports.length) return "";
+  if (sports.length === 1) return sports[0].sport;
+  return sports.map((s) => `${s.sport} (${s.count})`).join(", ");
+}
+
+function mergePlacesByName(places) {
+  if (!Array.isArray(places) || places.length <= 1) return places || [];
+  const merged = [];
+  for (const raw of places) {
+    const pl = {
+      ...raw,
+      sports: Array.isArray(raw.sports)
+        ? raw.sports.map((s) => ({ ...s }))
+        : raw.top_sport
+          ? [{ sport: raw.top_sport, count: raw.count, distance_km: raw.distance_km }]
+          : [],
+      activity_ids: Array.isArray(raw.activity_ids) ? [...raw.activity_ids] : [],
+      bounds: Array.isArray(raw.bounds) ? [...raw.bounds] : [raw.lat, raw.lng, raw.lat, raw.lng],
+    };
+    const normName = pl.place_name ? pl.place_name.trim().toLowerCase() : null;
+    let target = null;
+    if (normName) {
+      target = merged.find(
+        (ex) =>
+          ex.place_name &&
+          ex.place_name.trim().toLowerCase() === normName &&
+          haversineKm(pl.lat, pl.lng, ex.lat, ex.lng) <= 80.0
+      );
+    }
+    if (!target) {
+      merged.push(pl);
+    } else {
+      const totalCount = target.count + pl.count;
+      target.lat = Number(((target.lat * target.count + pl.lat * pl.count) / totalCount).toFixed(5));
+      target.lng = Number(((target.lng * target.count + pl.lng * pl.count) / totalCount).toFixed(5));
+      target.count = totalCount;
+      target.distance_km = Number((target.distance_km + pl.distance_km).toFixed(1));
+      target.elevation_m = Math.round((target.elevation_m || 0) + (pl.elevation_m || 0));
+
+      const sportMap = new Map();
+      for (const s of [...target.sports, ...pl.sports]) {
+        const cur = sportMap.get(s.sport) || { sport: s.sport, count: 0, distance_km: 0 };
+        cur.count += s.count || 0;
+        cur.distance_km = Number((cur.distance_km + (s.distance_km || 0)).toFixed(1));
+        sportMap.set(s.sport, cur);
+      }
+      target.sports = Array.from(sportMap.values()).sort(
+        (a, b) => b.count - a.count || b.distance_km - a.distance_km || a.sport.localeCompare(b.sport)
+      );
+      target.top_sport = target.sports[0]?.sport || target.top_sport;
+
+      const seenIds = new Set(target.activity_ids);
+      for (const aid of pl.activity_ids) {
+        if (!seenIds.has(aid)) {
+          seenIds.add(aid);
+          target.activity_ids.push(aid);
+        }
+      }
+      if (pl.first_date && (!target.first_date || pl.first_date < target.first_date)) {
+        target.first_date = pl.first_date;
+      }
+      if (pl.last_date && (!target.last_date || pl.last_date > target.last_date)) {
+        target.last_date = pl.last_date;
+      }
+      const lastYr = Number((target.last_date || "").slice(0, 4));
+      if (lastYr) target.last_year = lastYr;
+
+      target.bounds = [
+        Math.min(target.bounds[0], pl.bounds[0]),
+        Math.min(target.bounds[1], pl.bounds[1]),
+        Math.max(target.bounds[2], pl.bounds[2]),
+        Math.max(target.bounds[3], pl.bounds[3]),
+      ];
+    }
+  }
+
+  merged.sort((a, b) => b.count - a.count || b.distance_km - a.distance_km);
+  const home = merged[0];
+  merged.forEach((pl, idx) => {
+    pl.rank = idx + 1;
+    pl.distance_from_home_km = home
+      ? Number(haversineKm(home.lat, home.lng, pl.lat, pl.lng).toFixed(1))
+      : 0;
+  });
+  return merged;
+}
+
+function buildPlaceActivitiesPanel(pl, routesById) {
+  const panel = document.createElement("div");
+  panel.className = "place-activities-panel";
+  panel.addEventListener("click", (ev) => ev.stopPropagation());
+
+  const ids = Array.isArray(pl.activity_ids) ? pl.activity_ids : [];
+  const allActs = ids
+    .map((id) => routesById.get(id))
+    .filter(Boolean)
+    .sort((a, b) => (b.date || "").localeCompare(a.date || "") || b.id - a.id);
+
+  if (!allActs.length) {
+    panel.innerHTML = `<div class="muted place-act-empty">No mapped activities in this area.</div>`;
+    return panel;
+  }
+
+  let activeSport = "All";
+  let visibleCount = 15;
+
+  const sports = Array.isArray(pl.sports) ? pl.sports : [];
+  let filterBar = null;
+  if (sports.length > 1) {
+    filterBar = document.createElement("div");
+    filterBar.className = "place-act-filters";
+    panel.appendChild(filterBar);
+  }
+
+  const listWrap = document.createElement("div");
+  listWrap.className = "place-act-list";
+  panel.appendChild(listWrap);
+
+  const renderRows = () => {
+    if (filterBar) {
+      filterBar.innerHTML = "";
+      const allBtn = document.createElement("button");
+      allBtn.type = "button";
+      allBtn.className = `place-act-filter-btn${activeSport === "All" ? " active" : ""}`;
+      allBtn.textContent = `All (${allActs.length})`;
+      allBtn.addEventListener("click", () => {
+        activeSport = "All";
+        visibleCount = 15;
+        renderRows();
+      });
+      filterBar.appendChild(allBtn);
+
+      sports.forEach((s) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `place-act-filter-btn${activeSport === s.sport ? " active" : ""}`;
+        const col = SPORT_COLORS[s.sport] || "#f59e0b";
+        btn.innerHTML = `<span class="place-sport-dot" style="background:${col}"></span>${escapeHtml(s.sport)} (${s.count})`;
+        btn.addEventListener("click", () => {
+          activeSport = s.sport;
+          visibleCount = 15;
+          renderRows();
+        });
+        filterBar.appendChild(btn);
+      });
+    }
+
+    const filtered = activeSport === "All"
+      ? allActs
+      : allActs.filter((a) => a.sport === activeSport);
+    const slice = filtered.slice(0, visibleCount);
+
+    listWrap.innerHTML = slice
+      .map((act) => {
+        const col = SPORT_COLORS[act.sport] || "#f59e0b";
+        return `
+          <a href="#" class="place-act-row" data-open-activity="${act.id}">
+            <span class="place-sport-dot" style="background:${col}"></span>
+            <span class="place-act-main">
+              <span class="place-act-name">${escapeHtml(act.name)}</span>
+              <span class="place-act-sub">${escapeHtml(act.date || "")} • ${escapeHtml(act.sport)}</span>
+            </span>
+            <span class="place-act-dist">${fmtDist(act.distance_km, 1)}</span>
+          </a>
+        `;
+      })
+      .join("");
+
+    if (filtered.length > visibleCount) {
+      const moreBtn = document.createElement("button");
+      moreBtn.type = "button";
+      moreBtn.className = "place-act-more-btn";
+      const remaining = filtered.length - visibleCount;
+      moreBtn.textContent = `Show more (${remaining} remaining)`;
+      moreBtn.addEventListener("click", () => {
+        visibleCount += 25;
+        renderRows();
+      });
+      listWrap.appendChild(moreBtn);
+    }
+  };
+
+  renderRows();
+  return panel;
+}
+
 function renderPlacesList(places) {
   document.getElementById("places-list-count").textContent = `${places.length} areas`;
   const box = document.getElementById("places-list");
@@ -1683,31 +2149,67 @@ function renderPlacesList(places) {
     box.innerHTML = `<div class="muted" style="padding:12px;">No GPS activities found for these filters.</div>`;
     return;
   }
+
+  const routesById = new Map();
+  (state.mapData?.routes || []).forEach((rt) => routesById.set(rt.id, rt));
+
   places.forEach((pl) => {
     const el = document.createElement("div");
     el.className = "place-item";
     el.dataset.placeRank = String(pl.rank);
     const distTag = pl.rank === 1 ? "Home base" : `${fmtDist(pl.distance_from_home_km, 0)} away`;
     const displayLabel = pl.place_name || `${pl.lat.toFixed(2)}°N, ${pl.lng.toFixed(2)}°E`;
+    const sports = Array.isArray(pl.sports) && pl.sports.length
+      ? pl.sports
+      : [{ sport: pl.top_sport, count: pl.count }];
+    const multiSport = sports.length > 1;
+    const sportPillsHtml = sports
+      .map((s) => {
+        const col = SPORT_COLORS[s.sport] || "#f59e0b";
+        const label = multiSport ? `${escapeHtml(s.sport)} ${s.count}` : escapeHtml(s.sport);
+        return `<span class="place-sport-pill"><span class="place-sport-dot" style="background:${col}"></span>${label}</span>`;
+      })
+      .join("");
+
     el.innerHTML = `
       <div class="place-item-top">
         <span class="place-item-title" data-place-title="${pl.rank}">#${pl.rank} ${escapeHtml(displayLabel)}</span>
         <span class="badge badge-sport">${pl.count}</span>
       </div>
       <div class="place-item-meta">
-        <span>${fmtDist(pl.distance_km, 0)} • ${escapeHtml(pl.top_sport)}</span>
+        <span>${fmtDist(pl.distance_km, 0)}</span>
         <span>${distTag}</span>
       </div>
-      <div class="place-item-meta" style="margin-top:2px;">
+      <div class="place-sports-row">${sportPillsHtml}</div>
+      <div class="place-item-meta" style="margin-top:4px;">
         <span>${pl.lat.toFixed(3)}, ${pl.lng.toFixed(3)}</span>
         <span>${pl.first_date.slice(0, 7)} → ${pl.last_date.slice(0, 7)}</span>
       </div>
     `;
     el.addEventListener("click", () => {
-      document.querySelectorAll(".place-item").forEach((n) => n.classList.remove("active"));
-      el.classList.add("active");
-      if (state.placesMap) {
-        state.placesMap.flyTo([pl.lat, pl.lng], 13, { duration: 0.85 });
+      const wasActive = el.classList.contains("active");
+      document.querySelectorAll(".place-item").forEach((n) => {
+        n.classList.remove("active");
+        const existingPanel = n.querySelector(".place-activities-panel");
+        if (existingPanel) existingPanel.remove();
+      });
+      if (!wasActive) {
+        el.classList.add("active");
+        el.appendChild(buildPlaceActivitiesPanel(pl, routesById));
+        if (state.placesMap) {
+          if (
+            Array.isArray(pl.bounds) &&
+            pl.bounds.length === 4 &&
+            haversineKm(pl.bounds[0], pl.bounds[1], pl.bounds[2], pl.bounds[3]) > 2.5
+          ) {
+            state.placesMap.flyToBounds(
+              [[pl.bounds[0], pl.bounds[1]], [pl.bounds[2], pl.bounds[3]]],
+              { padding: [48, 48], maxZoom: 13, duration: 0.85 }
+            );
+          } else {
+            state.placesMap.flyTo([pl.lat, pl.lng], 13, { duration: 0.85 });
+          }
+        }
       }
     });
     box.appendChild(el);
@@ -1725,14 +2227,27 @@ async function resolveMissingPlaceNames(places) {
       const res = await apiPost("/api/map/resolve-place", { lat: pl.lat, lng: pl.lng });
       if (runId !== state.placeResolveRunId) return;
       if (res && res.label) {
-        pl.place_name = res.label;
-        const titleEl = document.querySelector(`[data-place-title="${pl.rank}"]`);
-        if (titleEl) titleEl.textContent = `#${pl.rank} ${res.label}`;
-        const marker = state.placeMarkersByRank[pl.rank];
-        if (marker) {
-          marker.setTooltipContent(
-            `<strong>#${pl.rank} ${escapeHtml(res.label)}</strong><br/>${pl.count} activities • ${fmtDist(pl.distance_km, 0)}`
-          );
+        const currentPlaces = state.mapData?.places || places;
+        const targetPl = currentPlaces.find((p) => p.cell_key === pl.cell_key) || pl;
+        targetPl.place_name = res.label;
+        const merged = mergePlacesByName(currentPlaces);
+        if (state.mapData && merged.length < currentPlaces.length) {
+          state.mapData.places = merged;
+          state.mapData.stats.places_count = merged.length;
+          document.getElementById("p-kpi-places").textContent = fmtNumber(merged.length);
+          renderPlacesList(merged);
+          renderPlacesLayers(state.mapData, false);
+        } else {
+          const titleEl = document.querySelector(`[data-place-title="${targetPl.rank}"]`);
+          if (titleEl) titleEl.textContent = `#${targetPl.rank} ${res.label}`;
+          const marker = state.placeMarkersByRank[targetPl.rank];
+          if (marker) {
+            const sportsSummary = formatPlaceSportsSummary(targetPl);
+            marker.setTooltipContent(
+              `<strong>#${targetPl.rank} ${escapeHtml(res.label)}</strong><br/>${targetPl.count} activities • ${fmtDist(targetPl.distance_km, 0)}` +
+              (sportsSummary ? `<br/>${escapeHtml(sportsSummary)}` : "")
+            );
+          }
         }
       }
       if (!res.cached) {
@@ -2182,7 +2697,7 @@ function renderStatus(data) {
   } else {
     authBadge.textContent = "Not Authenticated";
     authBadge.className = "badge badge-err";
-    document.getElementById("auth-athlete").textContent = "Run `uv run peakpulse auth`";
+    document.getElementById("auth-athlete").textContent = "Configure in Settings → Integrations";
     document.getElementById("auth-expiry").textContent = "—";
   }
   if (data.data_dir) {
@@ -2933,9 +3448,16 @@ function renderInsightProviders(providers) {
 
   if (configured.length === 0) {
     notice.innerHTML =
-      "No AI API key detected in <code>.env</code>. Add <code>GEMINI_API_KEY</code>, " +
-      "<code>OPENAI_API_KEY</code>, or <code>ANTHROPIC_API_KEY</code> to <code>.env</code> " +
-      "and restart PeakPulse to enable AI coaching.";
+      "No AI API key configured yet. Add a <strong>Gemini</strong>, <strong>OpenAI</strong>, or " +
+      "<strong>Anthropic</strong> API key in <a href=\"#\" id=\"link-open-settings-ai\" class=\"effort-link\">Settings → Integrations</a> " +
+      "to enable AI coaching.";
+    const link = notice.querySelector("#link-open-settings-ai");
+    if (link) {
+      link.addEventListener("click", (e) => {
+        e.preventDefault();
+        switchView("settings");
+      });
+    }
     notice.classList.remove("hidden");
     genBtn.disabled = true;
     syncInsightModelSelect();
@@ -3533,6 +4055,50 @@ function initApp() {
     state.settings.photos_enabled = enabled;
     applyPhotosVisibility();
     persistSettings({ photos_enabled: enabled }).catch((err) => alert(err.message));
+  });
+
+  // Integrations controls in Settings
+  document.getElementById("btn-toggle-strava-panel").addEventListener("click", () => {
+    setIntegrationPanelOpen("strava", !intPanelState.stravaOpen);
+  });
+  document.getElementById("btn-toggle-ai-panel").addEventListener("click", () => {
+    setIntegrationPanelOpen("ai", !intPanelState.aiOpen);
+  });
+  document.getElementById("btn-int-save-strava").addEventListener("click", () => {
+    saveStravaCredentials().catch((err) => setStravaIntegrationMessage(err.message, "err"));
+  });
+  document.getElementById("btn-int-connect-strava").addEventListener("click", () => {
+    startStravaOAuth().catch((err) => setStravaIntegrationMessage(err.message, "err"));
+  });
+  document.getElementById("btn-int-cancel-strava").addEventListener("click", () => {
+    apiPost("/api/integrations/strava/cancel")
+      .then(() => apiGet("/api/integrations"))
+      .then((res) => {
+        renderIntegrations(res);
+        setStravaIntegrationMessage("Authorization cancelled.", "info");
+      })
+      .catch((err) => setStravaIntegrationMessage(err.message, "err"));
+  });
+  document.getElementById("btn-int-disconnect-strava").addEventListener("click", () => {
+    apiPost("/api/integrations/strava/disconnect")
+      .then((res) => {
+        renderIntegrations(res);
+        setStravaIntegrationMessage("Strava account disconnected.", "info");
+        loadStatus().catch(() => {});
+      })
+      .catch((err) => setStravaIntegrationMessage(err.message, "err"));
+  });
+  document.getElementById("btn-int-save-ai").addEventListener("click", () => {
+    saveAiKeys().catch((err) => alert(err.message));
+  });
+  document.getElementById("btn-clear-gemini").addEventListener("click", () => {
+    clearAiKey("gemini").catch((err) => alert(err.message));
+  });
+  document.getElementById("btn-clear-openai").addEventListener("click", () => {
+    clearAiKey("openai").catch((err) => alert(err.message));
+  });
+  document.getElementById("btn-clear-anthropic").addEventListener("click", () => {
+    clearAiKey("anthropic").catch((err) => alert(err.message));
   });
 
   document.getElementById("btn-photos-sync-now").addEventListener("click", () => triggerSync("delta"));

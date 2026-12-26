@@ -44,19 +44,20 @@ This project was generated using the **[Antigravity](https://antigravity.google/
 - **Activity Photos & Google Photos-style gallery (optional, opt-in)** — enable **Activity Photos** in *Settings* to download Strava activity photos locally during sync (`data/photos/<year>/<activity_id>/`), browse them offline in a Google Photos-style day + city flow (splitting different locations visited on the same day, city-only labels with lazy Nominatim caching), filter by sport/year or instant city/title/caption search, keep memory footprint low via cached `420px` JPEG thumbnails (`Pillow`), and open full-resolution images on click in a keyboard-navigable lightbox with one-click jump to the activity
 - **Records & Personal Bests** — sport-specific personal records (defaulting to your most practiced sport) across *All Years* or any individual year, featuring clickable session/volume/streak record cards (*Longest Distance*, *Longest Duration*, *Biggest Climb*, *Fastest Session*, *Highest Effort/Power*, *Best Month*, *Best Week*, *Longest Streak*) and a **Best Efforts** table (`400m` to `Marathon` / `50K`) with year-vs-PR comparison and expandable **Top 3 podiums**
 - **AI Coach Insights (optional, manual trigger)** — multi-provider cloud coaching (**Google Gemini**, **OpenAI**, **Anthropic Claude**) via `httpx` with live model discovery (`ListModels`), instant zero-token local KPI snapshots (`7d / 30d / 365d`), structured coaching cards (verdict, 7-day review using laps, metric splits pacing/cardiac drift & Strava notes, 30d/365d trends, strengths, watch-outs, and actionable next steps), per-sport saved athlete goals, Italian/English coach output, and persistent SQLite report history with real token counters and stale-data badges
-- **Settings & personalization** — dedicated **Settings** panel persisted in SQLite for **Color scheme** (*Auto* with native Linux GNOME/GTK OS theme detection, *Light*, or *Dark*), **Units of measurement** (*Metric km/m* or *Imperial mi/ft* with instant live conversion across all views, charts, maps, and paces), **Auto-sync delta on app launch**, **Default sport on dashboards**, and sidebar visibility/sync toggles for **Activity Photos** and **AI coach Insights**
+- **Settings, encrypted Integrations & personalization** — dedicated **Settings** panel featuring a compact, collapsible **Integrations & API Keys** section at the top to configure **Strava API** credentials, authorize via **in-app OAuth2** (*Connect / Reconnect / Disconnect*), and manage **Gemini / OpenAI / Anthropic** API keys — encrypted at rest with **AES-256-GCM** using your Linux **OS Keyring (`libsecret`)** — alongside SQLite-persisted preferences for **Color scheme** (*Auto* with native GNOME/GTK OS theme detection, *Light*, or *Dark*), **Units of measurement** (*Metric km/m* or *Imperial mi/ft*), **Auto-sync delta on app launch**, **Default sport**, **Activity Photos**, and **AI coach Insights**
 - **Sync & API Control Panel** — live progress bar, real-time Server-Sent Events (SSE) log console, Strava 15-minute and daily API quota gauges, OAuth connection status, and local archive coverage & disk usage
 - **Resumable incremental delta sync** — fetches only new activities after the latest saved activity (with a 7-day overlap window to catch recent edits and newly added photos without duplicates), automatically waits for 15-minute rate-limit resets, and pauses cleanly before the daily quota so multi-year backfills resume seamlessly
-- **Hybrid SQLite + Parquet (+ optional Photos) storage** — relational metadata, laps, metric splits, gear, photo metadata, place-name cache, app settings, and saved AI coach insights/goals in SQLite (`data/peakpulse.db`, WAL mode), paired with ZSTD-compressed per-second telemetry streams in Apache Parquet (`data/streams/<year>/<activity_id>.parquet`) and optional local photo files (`data/photos/`)
-- **Native Linux desktop integration** — launches inside a native GTK/WebKit window via `pywebview` with Auto / Light / Dark theme support and a 1-command Freedesktop `.desktop` launcher (`peakpulse install-desktop`) for your application menu and dock
-- **Security-first, local-only design** — local HTTP server binds exclusively to `127.0.0.1` with `TrustedHostMiddleware`, blocks cross-origin `POST`/`DELETE` requests (`403`), sets strict security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`), validates a cryptographic OAuth2 `state` parameter against CSRF, writes tokens atomically with `0600` POSIX permissions (no TOCTOU window), keeps AI API keys strictly server-side in `.env`, parameterizes all SQL queries with allowlisted sort columns, enforces HTTPS-only/anti-SSRF + size limits on CDN photo downloads and Pillow decompression-bomb caps, escapes all HTML attributes, and enforces path-traversal checks on Parquet and photo files
+- **Hybrid SQLite + Parquet (+ optional Photos) storage** — relational metadata, laps, metric splits, gear, photo metadata, place-name cache, app settings, and saved AI coach insights/goals in SQLite (`peakpulse.db`, WAL mode), paired with ZSTD-compressed per-second telemetry streams in Apache Parquet (`streams/<year>/<activity_id>.parquet`) and optional local photo files (`photos/`)
+- **Self-contained Flatpak & native Linux desktop integration** — packaged as a self-contained **Flatpak** (`io.github.carloaugx.PeakPulse`) with offline-bundled frontend libraries (`ECharts`, `Leaflet`, `leaflet.heat`), XDG data/config directories, and native GTK/WebKit window rendering via `pywebview` (plus a 1-command `.desktop` launcher for source installs)
+- **Security-first, local-only design** — local HTTP server binds exclusively to `127.0.0.1` with `TrustedHostMiddleware`, blocks cross-origin `POST`/`DELETE` requests (`403`), sets strict security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`), validates a cryptographic OAuth2 `state` parameter against CSRF, encrypts API credentials via OS Keyring (`libsecret` + AES-256-GCM `secrets.enc`, atomic `0600`, never echoed back to the frontend), writes OAuth tokens atomically with `0600` POSIX permissions (no TOCTOU window), parameterizes all SQL queries with allowlisted sort columns, enforces HTTPS-only/anti-SSRF + size limits on CDN photo downloads and Pillow decompression-bomb caps, escapes all HTML attributes, and enforces path-traversal checks on Parquet and photo files
 
 ## Modular Architecture
 
 PeakPulse combines a modular Python sync/storage engine with an embedded FastAPI + ECharts + Leaflet frontend rendered in a native `pywebview` window:
 
 - `src/peakpulse/cli.py` — Typer CLI entry point (`auth`, `sync`, `status`, `ui`, `install-desktop`)
-- `src/peakpulse/config.py` — Environment loading (`.env`) and path resolution (`PEAKPULSE_DATA_DIR`, `PEAKPULSE_OAUTH_PORT`, optional AI provider keys)
+- `src/peakpulse/config.py` — XDG & Flatpak-aware path resolution, `.env` fallback, and settings loading
+- `src/peakpulse/secrets_store.py` — Encrypted API secrets store (OS Keyring `libsecret` + AES-256-GCM `secrets.enc` with atomic `0600` writes)
 - `src/peakpulse/auth.py` — Localhost OAuth2 flow with CSRF `state` verification, `0600` token persistence, and automatic token refresh
 - `src/peakpulse/client.py` — Strava API v3 HTTP client (`httpx`) with dynamic `X-ReadRateLimit-*` header tracking, retry handling, and persistent HTTPS CDN photo downloader
 - `src/peakpulse/storage.py` — SQLite WAL schema, idempotent upserts, ZSTD Parquet stream writer/reader, cached `Pillow` photo thumbnail generator, HR zone / Relative Effort / Personal Best / Insight analytics queries
@@ -64,16 +65,35 @@ PeakPulse combines a modular Python sync/storage engine with an embedded FastAPI
 - `src/peakpulse/sync.py` — 4-phase resumable sync engine (summaries → details/laps/splits/gear → per-second Parquet streams → optional local activity photos)
 - `src/peakpulse/sync_manager.py` — Thread-safe background sync controller with cooperative cancellation and live log ring buffer
 - `src/peakpulse/desktop.py` — Native GTK/WebKit `pywebview` launcher (with browser fallback) and Freedesktop `.desktop` installer
-- `src/peakpulse/web/app.py` — FastAPI REST endpoints (`/api/overview`, `/api/monthly`, `/api/map`, `/api/activities`, `/api/photos/*`, `/api/records`, `/api/insights/*`, `/api/settings`, `/api/status`, `/api/sync/*`) and SSE stream
-- `src/peakpulse/web/static/` — Frontend UI (`index.html`, `styles.css`, `app.js`)
+- `src/peakpulse/web/app.py` — FastAPI REST endpoints (`/api/overview`, `/api/monthly`, `/api/map`, `/api/activities`, `/api/photos/*`, `/api/records`, `/api/insights/*`, `/api/integrations/*`, `/api/settings`, `/api/status`, `/api/sync/*`) and SSE stream
+- `src/peakpulse/web/static/` — Frontend UI (`index.html`, `styles.css`, `app.js`), offline-bundled `vendor/` (`ECharts`, `Leaflet`, `leaflet.heat`), and packaged `assets/`
+- `packaging/flatpak/` — Flatpak manifest, AppStream metadata, desktop entry, and reproducible `.flatpak` bundle builder (`build-flatpak.sh`)
 - `assets/` — Vector (`icon.svg`) and raster (`icon.png`) Papirus-style application icons
 - `tests/` — Unit and API integration tests (`pytest`)
 
 ---
 
-## 1. System Dependencies (Debian / Ubuntu)
+## 1. Install via Flatpak (Recommended on Linux)
 
-Install Python `>= 3.11`, [`uv`](https://docs.astral.sh/uv/), and the native GTK/WebKit bindings once:
+> [!IMPORTANT]
+> **Prerequisite — Active Strava Subscription:** PeakPulse relies on the Strava API to sync your activities, telemetry streams, and metadata. An **active Strava subscription** is required to use the Strava API, making it a prerequisite for running PeakPulse.
+
+Download the `.flatpak` bundle from the latest GitHub Release (or build it locally with `./packaging/flatpak/build-flatpak.sh`) and install it:
+
+```bash
+flatpak install --user peakpulse-0.8.0-x86_64.flatpak
+flatpak run io.github.carloaugx.PeakPulse
+```
+
+Once launched, open **Settings → Integrations & API Keys** to enter your Strava `Client ID` / `Client Secret` (with **Authorization Callback Domain** set to `localhost` on [Strava API Settings](https://www.strava.com/settings/api)), click **Connect Strava**, and optionally add your Gemini / OpenAI / Anthropic API keys. All credentials are stored encrypted in your system keyring.
+
+*(Flatpak data is stored under `~/.var/app/io.github.carloaugx.PeakPulse/data/peakpulse/` and encrypted secrets under `~/.var/app/io.github.carloaugx.PeakPulse/config/peakpulse/`.)*
+
+---
+
+## 2. Running from Source (Debian / Ubuntu)
+
+Install Python `>= 3.11`, [`uv`](https://docs.astral.sh/uv/), and the native GTK/WebKit + `libsecret` bindings once:
 
 ```bash
 sudo apt update
@@ -81,49 +101,24 @@ sudo apt install -y \
   python3-gi \
   python3-gi-cairo \
   gir1.2-gtk-3.0 \
-  gir1.2-webkit2-4.1
+  gir1.2-webkit2-4.1 \
+  gir1.2-secret-1
 ```
 
----
-
-## 2. Initial Setup & Strava OAuth2
-
-1. Create a personal API application on [Strava API Settings](https://www.strava.com/settings/api) and set **Authorization Callback Domain** to `localhost`.
-2. Copy `.env.example` to `.env` and fill in your credentials:
-   ```bash
-   cp .env.example .env
-   ```
-   ```env
-   STRAVA_CLIENT_ID=your_client_id_here
-   STRAVA_CLIENT_SECRET=your_client_secret_here
-
-   # Optional: enable AI Coach Insights (configure one or more)
-   # GEMINI_API_KEY=your_gemini_api_key_here
-   # OPENAI_API_KEY=your_openai_api_key_here
-   # ANTHROPIC_API_KEY=your_anthropic_api_key_here
-   ```
-3. Install dependencies and authenticate once:
-   ```bash
-   uv sync
-   uv run peakpulse auth
-   ```
-   Tokens are saved locally in `data/tokens.json` (`0600`) and refreshed automatically on future runs.
-
----
-
-## 3. Run & Linux Desktop Launcher
+Then install dependencies and launch PeakPulse:
 
 ```bash
-uv run peakpulse install-desktop   # Installs ~/.local/share/applications/peakpulse.desktop
+uv sync
+uv run peakpulse install-desktop   # Optional: installs ~/.local/share/applications/peakpulse.desktop
 uv run peakpulse ui                # Launch PeakPulse in a native Linux window
 uv run peakpulse ui --browser      # Optional: open in your default web browser
 ```
 
-Once installed, search for **PeakPulse** in your Linux application menu and pin it to your dock.
+You can configure Strava and AI Coach keys directly from **Settings → Integrations & API Keys** (encrypted via OS Keyring), or alternatively via `.env` + `uv run peakpulse auth` for CLI-only usage.
 
 ---
 
-## 4. CLI Commands & Local Data Layout
+## 3. CLI Commands & Local Data Layout
 
 ```bash
 uv run peakpulse sync                 # Incremental delta sync (details + per-second streams)
