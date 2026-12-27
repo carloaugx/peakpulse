@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import time
+import urllib.parse
 from dataclasses import dataclass
 from typing import Any
 
@@ -54,11 +55,21 @@ PROVIDER_SPECS: dict[str, dict[str, Any]] = {
             "claude-fable-5-2",
         ],
     },
+    "local": {
+        "id": "local",
+        "label": "Local AI (Ollama / OpenAI-compatible)",
+        "env_var": "LOCAL_AI_BASE_URL",
+        "default_model": "",
+        "models": [],
+    },
 }
 
 _VALID_MODEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
+_VALID_LOCAL_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@+-]{1,160}$")
 _MODEL_LIST_CACHE_TTL_SEC = 600.0
+_LOCAL_MODEL_CACHE_TTL_SEC = 15.0
 _MODEL_LIST_CACHE: dict[tuple[str, str], tuple[float, list[str]]] = {}
+_LOCAL_DISCOVERY_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
 _EXCLUDED_MODEL_TOKENS = (
     "embedding",
@@ -85,6 +96,73 @@ _EXCLUDED_MODEL_TOKENS = (
 VALID_TONES = {"ok", "cyan", "warn", "err", "idle"}
 VALID_PRIORITIES = {"high", "medium", "low"}
 
+_COACH_REPORT_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "headline": {"type": "string"},
+        "status_label": {"type": "string"},
+        "status_tone": {"type": "string", "enum": ["ok", "cyan", "warn", "err", "idle"]},
+        "summary": {"type": "string"},
+        "week_review": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "summary": {"type": "string"},
+                "highlights": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["summary", "highlights"],
+        },
+        "trends": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "summary": {"type": "string"},
+                "metrics": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "label": {"type": "string"},
+                            "value": {"type": "string"},
+                            "note": {"type": "string"},
+                        },
+                        "required": ["label", "value", "note"],
+                    },
+                },
+            },
+            "required": ["summary", "metrics"],
+        },
+        "strengths": {"type": "array", "items": {"type": "string"}},
+        "watch_outs": {"type": "array", "items": {"type": "string"}},
+        "next_steps": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "title": {"type": "string"},
+                    "detail": {"type": "string"},
+                    "priority": {"type": "string", "enum": ["high", "medium", "low"]},
+                },
+                "required": ["title", "detail", "priority"],
+            },
+        },
+    },
+    "required": [
+        "headline",
+        "status_label",
+        "status_tone",
+        "summary",
+        "week_review",
+        "trends",
+        "strengths",
+        "watch_outs",
+        "next_steps",
+    ],
+}
+
 
 class CoachError(RuntimeError):
     def __init__(self, message: str, status_code: int = 502) -> None:
@@ -108,7 +186,183 @@ def get_provider_api_key(settings: Settings, provider: str) -> str | None:
         return settings.openai_api_key
     if provider == "anthropic":
         return settings.anthropic_api_key
+    if provider == "local":
+        return settings.local_ai_api_key
     return None
+
+
+def normalize_local_ai_base_url(raw_url: str | None) -> str | None:
+    """Validate and normalize a local AI endpoint URL (http/https only)."""
+    if raw_url is None:
+        return None
+    cleaned = raw_url.strip().rstrip("/")
+    if not cleaned:
+        return None
+    parsed = urllib.parse.urlparse(cleaned)
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.netloc
+        or not parsed.hostname
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise CoachError(
+            "Local AI Base URL must be a valid http:// or https:// URL without query or fragment.",
+            status_code=400,
+        )
+    return cleaned
+
+
+def _local_endpoint_roots(base_url: str) -> tuple[str, str, bool]:
+    """Return (root_url, v1_url, prefer_openai_first) from a normalized base URL."""
+    trimmed = base_url.rstrip("/")
+    if trimmed.endswith("/v1"):
+        root = trimmed[:-3].rstrip("/")
+        return root, trimmed, True
+    if trimmed.endswith("/api"):
+        root = trimmed[:-4].rstrip("/")
+        return root, f"{root}/v1", False
+    return trimmed, f"{trimmed}/v1", False
+
+
+def _filter_local_models(raw_models: list[str]) -> list[str]:
+    deduped = list(dict.fromkeys(m.strip() for m in raw_models if m and m.strip()))
+    chat_only = [m for m in deduped if _is_chat_text_model(m)]
+    return chat_only if chat_only else deduped
+
+
+def discover_local_models(
+    base_url: str,
+    api_key: str | None = None,
+    *,
+    http_client: httpx.Client | None = None,
+    use_cache: bool = True,
+) -> dict[str, Any]:
+    """Discover installed local models via Ollama (/api/tags) or OpenAI-compatible (/v1/models)."""
+    normalized = normalize_local_ai_base_url(base_url)
+    if not normalized:
+        return {
+            "reachable": False,
+            "base_url": None,
+            "backend": None,
+            "models": [],
+            "error": "Local AI Base URL is not configured.",
+        }
+
+    key_hash = hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()[:12]
+    cache_key = (normalized, key_hash)
+    now = time.monotonic()
+    if use_cache:
+        cached = _LOCAL_DISCOVERY_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < _LOCAL_MODEL_CACHE_TTL_SEC:
+            return dict(cached[1])
+
+    root_url, v1_url, prefer_openai = _local_endpoint_roots(normalized)
+    headers: dict[str, str] = {}
+    if api_key and api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+    owns_client = http_client is None
+    client = http_client or httpx.Client(timeout=3.0)
+
+    def _probe_ollama() -> tuple[bool, list[str], str | None, bool]:
+        """Returns (http_ok, models, error_msg, connection_failed)."""
+        try:
+            resp = client.get(f"{root_url}/api/tags", headers=headers)
+        except (httpx.ConnectError, httpx.TimeoutException) as exc:
+            return False, [], f"Cannot connect to {normalized}: {exc}", True
+        except httpx.HTTPError as exc:
+            return False, [], str(exc), False
+        if resp.status_code != 200:
+            return False, [], f"HTTP {resp.status_code} from /api/tags", False
+        try:
+            body = resp.json()
+        except Exception:
+            return False, [], "Invalid JSON from /api/tags", False
+        if not isinstance(body, dict) or not isinstance(body.get("models"), list):
+            return False, [], "Unexpected /api/tags response format", False
+        names = [
+            str(item.get("name") or item.get("model") or "")
+            for item in body["models"]
+            if isinstance(item, dict)
+        ]
+        return True, _filter_local_models(names), None, False
+
+    def _probe_openai() -> tuple[bool, list[str], str | None, bool]:
+        """Returns (http_ok, models, error_msg, connection_failed)."""
+        try:
+            resp = client.get(f"{v1_url}/models", headers=headers)
+        except (httpx.ConnectError, httpx.TimeoutException) as exc:
+            return False, [], f"Cannot connect to {normalized}: {exc}", True
+        except httpx.HTTPError as exc:
+            return False, [], str(exc), False
+        if resp.status_code != 200:
+            return False, [], f"HTTP {resp.status_code} from /v1/models", False
+        try:
+            body = resp.json()
+        except Exception:
+            return False, [], "Invalid JSON from /v1/models", False
+        if not isinstance(body, dict) or not isinstance(body.get("data"), list):
+            return False, [], "Unexpected /v1/models response format", False
+        names = [
+            str(item.get("id") or "")
+            for item in body["data"]
+            if isinstance(item, dict)
+        ]
+        return True, _filter_local_models(names), None, False
+
+    probes = (
+        [("openai_compat", _probe_openai), ("ollama", _probe_ollama)]
+        if prefer_openai
+        else [("ollama", _probe_ollama), ("openai_compat", _probe_openai)]
+    )
+
+    result: dict[str, Any] = {
+        "reachable": False,
+        "base_url": normalized,
+        "backend": None,
+        "models": [],
+        "error": None,
+    }
+    last_error: str | None = None
+    first_empty_backend: str | None = None
+    try:
+        for backend_name, probe_fn in probes:
+            ok, models, err, conn_failed = probe_fn()
+            if ok and models:
+                result = {
+                    "reachable": True,
+                    "base_url": normalized,
+                    "backend": backend_name,
+                    "models": models,
+                    "error": None,
+                }
+                break
+            if ok and not models and first_empty_backend is None:
+                first_empty_backend = backend_name
+                continue
+            if err:
+                last_error = err
+            if conn_failed:
+                break
+        else:
+            if first_empty_backend is not None:
+                result = {
+                    "reachable": True,
+                    "base_url": normalized,
+                    "backend": first_empty_backend,
+                    "models": [],
+                    "error": None,
+                }
+            else:
+                result["error"] = last_error or f"No compatible local AI endpoint found at {normalized}."
+    finally:
+        if owns_client:
+            client.close()
+
+    if use_cache:
+        _LOCAL_DISCOVERY_CACHE[cache_key] = (now, dict(result))
+    return result
 
 
 def _is_chat_text_model(model_id: str) -> bool:
@@ -204,9 +458,53 @@ def list_providers(
     fetch_live: bool = False,
     http_client: httpx.Client | None = None,
 ) -> list[dict[str, Any]]:
-    """Return provider metadata and whether each API key is configured (never exposing keys)."""
+    """Return provider metadata and whether each API key/endpoint is configured (never exposing keys)."""
     result: list[dict[str, Any]] = []
     for key, spec in PROVIDER_SPECS.items():
+        if key == "local":
+            try:
+                base_url = normalize_local_ai_base_url(settings.local_ai_base_url)
+            except CoachError:
+                base_url = None
+            configured = bool(base_url)
+            models: list[str] = []
+            default_model = ""
+            live_loaded = False
+            reachable = False
+            backend: str | None = None
+            discovery_error: str | None = None
+
+            if configured and fetch_live and base_url:
+                disc = discover_local_models(
+                    base_url,
+                    settings.local_ai_api_key,
+                    http_client=http_client,
+                    use_cache=True,
+                )
+                models = list(disc["models"])
+                default_model = models[0] if models else ""
+                reachable = bool(disc["reachable"])
+                live_loaded = reachable and bool(models)
+                backend = disc["backend"]
+                discovery_error = disc["error"]
+
+            result.append(
+                {
+                    "id": spec["id"],
+                    "label": spec["label"],
+                    "env_var": spec["env_var"],
+                    "configured": configured,
+                    "default_model": default_model,
+                    "models": models,
+                    "live_models": live_loaded,
+                    "base_url": base_url,
+                    "reachable": reachable,
+                    "backend": backend,
+                    "discovery_error": discovery_error,
+                }
+            )
+            continue
+
         api_key = get_provider_api_key(settings, key)
         configured = bool(api_key)
         models = list(spec["models"])
@@ -665,6 +963,95 @@ def _call_anthropic(
     return text, usage.get("input_tokens"), usage.get("output_tokens")
 
 
+def _call_local(
+    client: httpx.Client,
+    base_url: str,
+    api_key: str | None,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+) -> tuple[str, int | None, int | None]:
+    root_url, v1_url, _ = _local_endpoint_roots(base_url)
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if api_key and api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+
+    # 1. OpenAI-compatible /v1/chat/completions (LM Studio, Ollama, llama.cpp, vLLM, LocalAI)
+    # Try structured json_schema first (enforces 100% valid JSON grammar in LM Studio & llama.cpp),
+    # then fall back to json_object, then plain prompt if the server rejects response_format.
+    format_attempts: list[dict[str, Any] | None] = [
+        {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "coach_report",
+                "strict": True,
+                "schema": _COACH_REPORT_JSON_SCHEMA,
+            },
+        },
+        {"type": "json_object"},
+        None,
+    ]
+    resp: httpx.Response | None = None
+    for fmt in format_attempts:
+        payload: dict[str, Any] = {
+            "model": model,
+            "temperature": 0.4,
+            "max_tokens": 2048,
+            "messages": messages,
+        }
+        if fmt is not None:
+            payload["response_format"] = fmt
+        attempt = client.post(f"{v1_url}/chat/completions", headers=headers, json=payload)
+        resp = attempt
+        if attempt.status_code not in (400, 422):
+            break
+    assert resp is not None
+
+    # 2. Fallback to native Ollama /api/chat if /v1/chat/completions is not available
+    if resp.status_code == 404:
+        ollama_resp = client.post(
+            f"{root_url}/api/chat",
+            headers=headers,
+            json={
+                "model": model,
+                "stream": False,
+                "format": "json",
+                "options": {"temperature": 0.4, "num_predict": 2048},
+                "messages": messages,
+            },
+        )
+        if ollama_resp.status_code >= 400:
+            detail = _extract_api_error(ollama_resp)
+            raise CoachError(
+                f"Local AI (Ollama) API error ({ollama_resp.status_code}): {detail}",
+                status_code=502,
+            )
+        odata = ollama_resp.json()
+        text = str((odata.get("message") or {}).get("content") or "").strip()
+        if not text:
+            raise CoachError("Local AI (Ollama) returned an empty response.", status_code=502)
+        return text, odata.get("prompt_eval_count"), odata.get("eval_count")
+
+    if resp.status_code >= 400:
+        detail = _extract_api_error(resp)
+        raise CoachError(f"Local AI API error ({resp.status_code}): {detail}", status_code=502)
+
+    data = resp.json()
+    choices = data.get("choices") or []
+    if not choices:
+        raise CoachError("Local AI returned no choices.", status_code=502)
+    text = str((choices[0].get("message") or {}).get("content") or "").strip()
+    if not text:
+        raise CoachError("Local AI returned an empty response.", status_code=502)
+    usage = data.get("usage") or {}
+    return text, usage.get("prompt_tokens"), usage.get("completion_tokens")
+
+
 def _extract_api_error(resp: httpx.Response) -> str:
     try:
         body = resp.json()
@@ -689,45 +1076,94 @@ def generate_coach_insight(
     model: str | None = None,
     language: str = "it",
     goal: str | None = None,
+    timeout_seconds: float | None = None,
     http_client: httpx.Client | None = None,
 ) -> CoachResult:
     if provider not in PROVIDER_SPECS:
         raise CoachError(f"Unsupported AI provider: {provider}", status_code=400)
 
-    api_key = get_provider_api_key(settings, provider)
-    if not api_key:
-        env_var = PROVIDER_SPECS[provider]["env_var"]
-        raise CoachError(
-            f"Missing {env_var} in .env. Add it to .env and restart PeakPulse to use {PROVIDER_SPECS[provider]['label']}.",
-            status_code=400,
-        )
+    local_base_url: str | None = None
+    api_key: str | None = None
 
-    resolved_model = (model or "").strip() or PROVIDER_SPECS[provider]["default_model"]
-    if not _VALID_MODEL_RE.match(resolved_model):
-        raise CoachError("Invalid AI model identifier.", status_code=400)
+    if provider == "local":
+        local_base_url = normalize_local_ai_base_url(settings.local_ai_base_url)
+        if not local_base_url:
+            raise CoachError(
+                "Missing LOCAL_AI_BASE_URL. Configure your local AI endpoint in Settings → Integrations.",
+                status_code=400,
+            )
+        api_key = settings.local_ai_api_key
+        resolved_model = (model or "").strip()
+        if not resolved_model:
+            disc = discover_local_models(
+                local_base_url,
+                api_key,
+                http_client=http_client,
+                use_cache=False,
+            )
+            if disc["models"]:
+                resolved_model = disc["models"][0]
+            else:
+                raise CoachError(
+                    disc["error"] or "No local AI model selected or discovered.",
+                    status_code=400,
+                )
+        if not _VALID_LOCAL_MODEL_RE.match(resolved_model):
+            raise CoachError("Invalid local AI model identifier.", status_code=400)
+    else:
+        api_key = get_provider_api_key(settings, provider)
+        if not api_key:
+            env_var = PROVIDER_SPECS[provider]["env_var"]
+            raise CoachError(
+                f"Missing {env_var}. Configure it in Settings → Integrations (or in .env) to use {PROVIDER_SPECS[provider]['label']}.",
+                status_code=400,
+            )
+        resolved_model = (model or "").strip() or PROVIDER_SPECS[provider]["default_model"]
+        if not _VALID_MODEL_RE.match(resolved_model):
+            raise CoachError("Invalid AI model identifier.", status_code=400)
+
     resolved_lang = "en" if language == "en" else "it"
     system_prompt = _build_system_prompt(resolved_lang)
     prompt_payload = build_prompt_payload(context, goal)
     user_prompt = (
         "Analyze the following athlete training dataset and return the coaching report JSON:\n\n"
-        + json.dumps(prompt_payload, ensure_ascii=False)
+        + json.dumps(prompt_payload, ensure_ascii=False, separators=(",", ":"))
     )
 
     owns_client = http_client is None
-    client = http_client or httpx.Client(timeout=60.0)
+    effective_read_timeout = (
+        float(timeout_seconds)
+        if timeout_seconds is not None and timeout_seconds > 0
+        else (600.0 if provider == "local" else 150.0)
+    )
+    timeout = httpx.Timeout(
+        connect=10.0,
+        read=effective_read_timeout,
+        write=30.0,
+        pool=10.0,
+    )
+    client = http_client or httpx.Client(timeout=timeout)
     try:
         try:
             if provider == "gemini":
+                assert api_key is not None
                 raw_text, in_tok, out_tok = _call_gemini(
                     client, api_key, resolved_model, system_prompt, user_prompt
                 )
             elif provider == "openai":
+                assert api_key is not None
                 raw_text, in_tok, out_tok = _call_openai(
                     client, api_key, resolved_model, system_prompt, user_prompt
                 )
-            else:
+            elif provider == "anthropic":
+                assert api_key is not None
                 raw_text, in_tok, out_tok = _call_anthropic(
                     client, api_key, resolved_model, system_prompt, user_prompt
+                )
+            else:
+                assert local_base_url is not None
+                raw_text, in_tok, out_tok = _call_local(
+                    client, local_base_url, api_key, resolved_model, system_prompt, user_prompt
                 )
         except httpx.TimeoutException as exc:
             raise CoachError(

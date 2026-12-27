@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import os
+import secrets
 import shutil
 import socket
 import subprocess
@@ -9,6 +11,7 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
+from typing import Any
 
 import uvicorn
 from rich.console import Console
@@ -18,7 +21,7 @@ from peakpulse.web.app import create_app
 
 
 def _compute_default_window_rect() -> tuple[int, int, int | None, int | None]:
-    """Compute 85% width x 80% height of the primary monitor's usable workarea, centered within it."""
+    """Compute 78% of the primary monitor's usable workarea (below GNOME's 80% auto-maximize threshold)."""
     try:
         import gi  # type: ignore[import-untyped]
 
@@ -33,14 +36,61 @@ def _compute_default_window_rect() -> tuple[int, int, int | None, int | None]:
             if monitor is not None:
                 area = monitor.get_workarea()
                 if area.width > 0 and area.height > 0:
-                    w = max(1000, int(area.width * 0.85))
-                    h = max(660, int(area.height * 0.80))
+                    w = max(1000, int(area.width * 0.78))
+                    h = max(660, int(area.height * 0.78))
                     x = int(area.x + (area.width - w) // 2)
                     y = int(area.y + (area.height - h) // 2)
                     return w, h, x, y
     except Exception:
         pass
-    return 1360, 880, None, None
+    return 1280, 820, None, None
+
+
+_WINDOW_GEOM_VERSION = 6
+
+
+def _load_window_geometry(path: Path, fallback_w: int = 1360, fallback_h: int = 880) -> dict[str, Any]:
+    default: dict[str, Any] = {
+        "version": _WINDOW_GEOM_VERSION,
+        "width": max(1000, int(fallback_w)),
+        "height": max(660, int(fallback_h)),
+        "maximized": False,
+    }
+    if not path.exists():
+        return default
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if raw.get("version") != _WINDOW_GEOM_VERSION:
+            return default
+        w = int(raw.get("width", fallback_w))
+        h = int(raw.get("height", fallback_h))
+        return {
+            "version": _WINDOW_GEOM_VERSION,
+            "width": max(1000, min(w, 7680)),
+            "height": max(660, min(h, 4320)),
+            "maximized": bool(raw.get("maximized", False)),
+        }
+    except Exception:
+        return default
+
+
+def _save_window_geometry(path: Path, width: int, height: int, maximized: bool) -> None:
+    payload = json.dumps(
+        {
+            "version": _WINDOW_GEOM_VERSION,
+            "width": max(1000, min(int(width), 7680)),
+            "height": max(660, min(int(height), 4320)),
+            "maximized": bool(maximized),
+        },
+        indent=2,
+    ).encode("utf-8")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(3)}")
+        tmp.write_bytes(payload)
+        os.replace(tmp, path)
+    except OSError:
+        pass
 
 
 def _find_free_port(host: str, preferred: int) -> int:
@@ -130,17 +180,125 @@ def launch_desktop_app(
 
         import webview  # type: ignore[import-untyped]
 
-        width, height, x, y = _compute_default_window_rect()
-        webview.create_window(
+        def_w, def_h, _, _ = _compute_default_window_rect()
+        geom_path = settings.data_dir / "window.json"
+        geom = _load_window_geometry(geom_path, fallback_w=def_w, fallback_h=def_h)
+
+        window = webview.create_window(
             title="PeakPulse",
             url=url,
-            width=width,
-            height=height,
-            x=x,
-            y=y,
+            width=int(geom["width"]),
+            height=int(geom["height"]),
+            maximized=bool(geom["maximized"]),
             min_size=(1000, 660),
             background_color="#F4F6F9",
         )
+
+        def _attach_gtk_geometry_tracker() -> None:
+            """Track floating Gtk.Window logical size and maximized state on the GTK main loop."""
+            gtk_win = getattr(window, "native", None)
+            if gtk_win is None:
+                return
+            try:
+                import gi  # type: ignore[import-untyped]
+
+                gi.require_version("Gdk", "3.0")
+                from gi.repository import Gdk, GLib  # type: ignore[import-untyped]
+            except Exception:
+                return
+
+            non_floating_mask = (
+                Gdk.WindowState.MAXIMIZED
+                | Gdk.WindowState.FULLSCREEN
+                | Gdk.WindowState.ICONIFIED
+                | getattr(Gdk.WindowState, "TILED", 0)
+                | getattr(Gdk.WindowState, "TOP_TILED", 0)
+                | getattr(Gdk.WindowState, "BOTTOM_TILED", 0)
+                | getattr(Gdk.WindowState, "LEFT_TILED", 0)
+                | getattr(Gdk.WindowState, "RIGHT_TILED", 0)
+            )
+            max_mask = Gdk.WindowState.MAXIMIZED | Gdk.WindowState.FULLSCREEN
+
+            tracked: dict[str, Any] = {
+                "width": int(geom["width"]),
+                "height": int(geom["height"]),
+                "maximized": bool(geom["maximized"]),
+                "non_floating": bool(geom["maximized"]),
+                "timer_id": 0,
+            }
+
+            def _cancel_timer() -> None:
+                tid = tracked["timer_id"]
+                if tid:
+                    tracked["timer_id"] = 0
+                    try:
+                        GLib.source_remove(tid)
+                    except Exception:
+                        pass
+
+            def _current_gdk_state() -> int:
+                gdk_w = gtk_win.get_window()
+                return int(gdk_w.get_state()) if gdk_w is not None else 0
+
+            def _sample_floating_size() -> bool:
+                tracked["timer_id"] = 0
+                try:
+                    st = _current_gdk_state()
+                    is_max = bool(gtk_win.is_maximized() or (st & max_mask))
+                    is_nf = bool(is_max or (st & non_floating_mask))
+                    tracked["maximized"] = is_max
+                    tracked["non_floating"] = is_nf
+                    if not is_nf:
+                        w, h = gtk_win.get_size()
+                        if w >= 1000 and h >= 660:
+                            tracked["width"] = int(w)
+                            tracked["height"] = int(h)
+                            _save_window_geometry(
+                                geom_path, tracked["width"], tracked["height"], False
+                            )
+                except Exception:
+                    pass
+                return False
+
+            def _on_window_state(_widget: object, event: Any) -> bool:
+                st = int(event.new_window_state)
+                is_max = bool(st & max_mask)
+                is_nf = bool(is_max or (st & non_floating_mask))
+                tracked["maximized"] = is_max
+                tracked["non_floating"] = is_nf
+                if is_nf:
+                    _cancel_timer()
+                return False
+
+            def _on_size_allocate(_widget: object, _alloc: object) -> None:
+                if tracked["non_floating"] or gtk_win.is_maximized():
+                    return
+                _cancel_timer()
+                tracked["timer_id"] = GLib.timeout_add(220, _sample_floating_size)
+
+            def _on_closing() -> None:
+                _cancel_timer()
+                try:
+                    st = _current_gdk_state()
+                    is_max = bool(gtk_win.is_maximized() or (st & max_mask))
+                    is_nf = bool(is_max or (st & non_floating_mask))
+                    tracked["maximized"] = is_max
+                    if not is_nf:
+                        w, h = gtk_win.get_size()
+                        if w >= 1000 and h >= 660:
+                            tracked["width"] = int(w)
+                            tracked["height"] = int(h)
+                except Exception:
+                    pass
+                _save_window_geometry(
+                    geom_path, tracked["width"], tracked["height"], tracked["maximized"]
+                )
+
+            gtk_win.connect("window-state-event", _on_window_state)
+            gtk_win.connect("size-allocate", _on_size_allocate)
+            window.events.closing += _on_closing
+
+        window.events.before_show += _attach_gtk_geometry_tracker
 
         webview_storage = settings.data_dir / "webview"
         webview_storage.mkdir(parents=True, exist_ok=True)

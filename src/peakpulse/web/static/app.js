@@ -66,11 +66,15 @@ const state = {
     unit_system: "metric",
     photos_enabled: false,
     insights_enabled: true,
+    update_check_enabled: true,
     default_sport: "All",
     coach_language: "it",
+    ai_cloud_timeout_sec: 150,
+    ai_local_timeout_sec: 600,
     system_theme: null,
   },
   settingsSavedTimer: null,
+  updateInfo: null,
 };
 
 // ---------- Formatting & Unit Helpers ----------
@@ -370,6 +374,8 @@ function renderSettingsControls() {
   if (phChk) phChk.checked = s.photos_enabled === true;
   const insChk = document.getElementById("set-insights-enabled");
   if (insChk) insChk.checked = s.insights_enabled !== false;
+  const updChk = document.getElementById("set-update-check-enabled");
+  if (updChk) updChk.checked = s.update_check_enabled !== false;
   const sportSel = document.getElementById("set-default-sport");
   if (sportSel && Array.from(sportSel.options).some((o) => o.value === s.default_sport)) {
     sportSel.value = s.default_sport;
@@ -378,6 +384,10 @@ function renderSettingsControls() {
   if (langEl && (s.coach_language === "it" || s.coach_language === "en")) {
     langEl.value = s.coach_language;
   }
+  const cloudToEl = document.getElementById("set-ai-cloud-timeout");
+  if (cloudToEl) cloudToEl.value = String(s.ai_cloud_timeout_sec ?? 150);
+  const localToEl = document.getElementById("set-ai-local-timeout");
+  if (localToEl) localToEl.value = String(s.ai_local_timeout_sec ?? 600);
 }
 
 function flashSettingsSaved() {
@@ -407,11 +417,23 @@ function applyLoadedSettings(payload, { applySport = false } = {}) {
   if (typeof payload.insights_enabled === "boolean") {
     state.settings.insights_enabled = payload.insights_enabled;
   }
+  if (typeof payload.update_check_enabled === "boolean") {
+    state.settings.update_check_enabled = payload.update_check_enabled;
+    if (!payload.update_check_enabled) {
+      applyUpdateStatus(null);
+    }
+  }
   if (typeof payload.default_sport === "string" && payload.default_sport.trim()) {
     state.settings.default_sport = payload.default_sport.trim();
   }
   if (payload.coach_language === "it" || payload.coach_language === "en") {
     state.settings.coach_language = payload.coach_language;
+  }
+  if (typeof payload.ai_cloud_timeout_sec === "number" && Number.isFinite(payload.ai_cloud_timeout_sec)) {
+    state.settings.ai_cloud_timeout_sec = payload.ai_cloud_timeout_sec;
+  }
+  if (typeof payload.ai_local_timeout_sec === "number" && Number.isFinite(payload.ai_local_timeout_sec)) {
+    state.settings.ai_local_timeout_sec = payload.ai_local_timeout_sec;
   }
   if (payload.system_theme === "dark" || payload.system_theme === "light" || payload.system_theme === null) {
     state.settings.system_theme = payload.system_theme;
@@ -441,19 +463,36 @@ async function loadSettingsView() {
 
 let integrationsSavedTimer = null;
 let oauthPollTimer = null;
-const intPanelState = { stravaOpen: null, aiOpen: null };
+const intPanelState = { stravaOpen: null, aiOpen: null, localAiOpen: null };
 
 function setIntegrationPanelOpen(panel, open) {
-  const isStrava = panel === "strava";
-  const bodyEl = document.getElementById(isStrava ? "int-strava-body" : "int-ai-body");
-  const btnEl = document.getElementById(isStrava ? "btn-toggle-strava-panel" : "btn-toggle-ai-panel");
-  if (isStrava) intPanelState.stravaOpen = open;
-  else intPanelState.aiOpen = open;
+  const map = {
+    strava: { body: "int-strava-body", btn: "btn-toggle-strava-panel", key: "stravaOpen" },
+    ai: { body: "int-ai-body", btn: "btn-toggle-ai-panel", key: "aiOpen" },
+    localAi: { body: "int-local-ai-body", btn: "btn-toggle-local-ai-panel", key: "localAiOpen" },
+  };
+  const cfg = map[panel];
+  if (!cfg) return;
+  const bodyEl = document.getElementById(cfg.body);
+  const btnEl = document.getElementById(cfg.btn);
+  intPanelState[cfg.key] = open;
   if (bodyEl) bodyEl.classList.toggle("hidden", !open);
   if (btnEl) {
     btnEl.setAttribute("aria-expanded", open ? "true" : "false");
     btnEl.innerHTML = open ? "Close &#9652;" : "Edit &#9662;";
   }
+}
+
+function setLocalAiIntegrationMessage(text, tone = "info") {
+  const el = document.getElementById("int-local-ai-msg");
+  if (!el) return;
+  if (!text) {
+    el.textContent = "";
+    el.className = "int-msg hidden";
+    return;
+  }
+  el.textContent = text;
+  el.className = `int-msg ${tone === "err" ? "int-msg-err" : tone === "ok" ? "int-msg-ok" : ""}`.trim();
 }
 
 function flashIntegrationsSaved() {
@@ -619,6 +658,43 @@ function renderIntegrations(data) {
       clr.classList.toggle("hidden", !info.configured || info.source === "env");
     }
   });
+
+  // Local AI (Ollama / OpenAI-compatible)
+  const localAi = ai.local || {};
+  const localSummaryEl = document.getElementById("int-local-ai-summary");
+  if (localSummaryEl) {
+    if (localAi.configured && localAi.base_url) {
+      localSummaryEl.textContent = `Configured · ${localAi.base_url}`;
+      localSummaryEl.className = "badge badge-ok";
+    } else {
+      localSummaryEl.textContent = "Optional · Not set";
+      localSummaryEl.className = "badge badge-idle";
+    }
+  }
+  if (intPanelState.localAiOpen === null) {
+    setIntegrationPanelOpen("localAi", false);
+  }
+  const localUrlInp = document.getElementById("int-local-ai-url");
+  if (localUrlInp && !localUrlInp.value && localAi.base_url) {
+    localUrlInp.value = localAi.base_url;
+  }
+  const localKeyHint = document.getElementById("int-local-ai-key-hint");
+  const localKeyInp = document.getElementById("int-local-ai-key");
+  const localKeyInfo = localAi.api_key || {};
+  if (localKeyHint) {
+    localKeyHint.textContent = localKeyInfo.configured
+      ? `(saved ${localKeyInfo.hint || "••••"})`
+      : "";
+  }
+  if (localKeyInp) {
+    localKeyInp.placeholder = localKeyInfo.configured
+      ? "Leave blank to keep saved key"
+      : "Leave blank for Ollama / LM Studio";
+  }
+  const clearLocalBtn = document.getElementById("btn-clear-local-ai");
+  if (clearLocalBtn) {
+    clearLocalBtn.classList.toggle("hidden", !localAi.configured || localAi.source === "env");
+  }
 }
 
 async function saveStravaCredentials() {
@@ -695,6 +771,81 @@ async function clearAiKey(provider) {
   renderIntegrations(res);
   flashIntegrationsSaved();
   setIntegrationPanelOpen("ai", false);
+}
+
+async function saveLocalAiConfig() {
+  const urlVal = (document.getElementById("int-local-ai-url")?.value || "").trim();
+  const keyVal = (document.getElementById("int-local-ai-key")?.value || "").trim();
+  if (!urlVal) {
+    setLocalAiIntegrationMessage("Enter a Base URL (e.g. http://localhost:11434) before saving.", "err");
+    return;
+  }
+  setLocalAiIntegrationMessage("");
+  const patch = { local_ai_base_url: urlVal };
+  if (keyVal) patch.local_ai_api_key = keyVal;
+  const res = await apiPost("/api/integrations", patch);
+  const keyInp = document.getElementById("int-local-ai-key");
+  if (keyInp) keyInp.value = "";
+  renderIntegrations(res);
+  flashIntegrationsSaved();
+  setLocalAiIntegrationMessage("Local AI endpoint saved. Click 'Test & Discover Models' to verify.", "ok");
+}
+
+async function testLocalAiConnection() {
+  const urlVal = (document.getElementById("int-local-ai-url")?.value || "").trim();
+  const keyVal = (document.getElementById("int-local-ai-key")?.value || "").trim();
+  const btn = document.getElementById("btn-int-test-local-ai");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Testing...";
+  }
+  setLocalAiIntegrationMessage("Connecting and discovering local models...", "info");
+  try {
+    const payload = {};
+    if (urlVal) payload.base_url = urlVal;
+    if (keyVal) payload.api_key = keyVal;
+    const res = await apiPost("/api/integrations/local-ai/test", payload);
+    if (res.reachable) {
+      const backendLabel = res.backend === "ollama" ? "Ollama" : "OpenAI-compatible";
+      const models = res.models || [];
+      if (models.length > 0) {
+        const preview = models.slice(0, 6).join(", ") + (models.length > 6 ? ` (+${models.length - 6} more)` : "");
+        setLocalAiIntegrationMessage(
+          `Connected (${backendLabel}) · ${models.length} ${models.length === 1 ? "model" : "models"} found: ${preview}`,
+          "ok"
+        );
+      } else {
+        setLocalAiIntegrationMessage(
+          `Connected (${backendLabel}), but no chat models were found. Pull or load a model first (e.g. 'ollama pull llama3.2').`,
+          "info"
+        );
+      }
+    } else {
+      setLocalAiIntegrationMessage(res.error || "Could not reach local AI server.", "err");
+    }
+  } catch (err) {
+    setLocalAiIntegrationMessage(err.message || "Failed to test local AI connection.", "err");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Test & Discover Models";
+    }
+  }
+}
+
+async function clearLocalAiConfig() {
+  const res = await apiPost("/api/integrations", {
+    local_ai_base_url: "",
+    local_ai_api_key: "",
+  });
+  const urlInp = document.getElementById("int-local-ai-url");
+  const keyInp = document.getElementById("int-local-ai-key");
+  if (urlInp) urlInp.value = "";
+  if (keyInp) keyInp.value = "";
+  setLocalAiIntegrationMessage("");
+  renderIntegrations(res);
+  flashIntegrationsSaved();
+  setIntegrationPanelOpen("localAi", false);
 }
 
 async function persistSettings(patch) {
@@ -3433,23 +3584,35 @@ function populateInsightsSportDropdown(sports) {
 function renderInsightProviders(providers) {
   state.insightProviders = providers || [];
   const provSel = document.getElementById("insight-provider");
+  const modelSel = document.getElementById("insight-model");
   const notice = document.getElementById("insight-provider-notice");
   const genBtn = document.getElementById("btn-insight-generate");
 
   const configured = state.insightProviders.filter((p) => p.configured);
   provSel.innerHTML = "";
-  state.insightProviders.forEach((p) => {
-    const opt = document.createElement("option");
-    opt.value = p.id;
-    opt.textContent = p.configured ? p.label : `${p.label} (no key)`;
-    opt.disabled = !p.configured;
-    provSel.appendChild(opt);
-  });
 
   if (configured.length === 0) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "AI not available (no key)";
+    opt.disabled = true;
+    opt.selected = true;
+    provSel.appendChild(opt);
+    provSel.disabled = true;
+
+    modelSel.innerHTML = "";
+    const mOpt = document.createElement("option");
+    mOpt.value = "";
+    mOpt.textContent = "—";
+    mOpt.disabled = true;
+    mOpt.selected = true;
+    modelSel.appendChild(mOpt);
+    modelSel.disabled = true;
+
     notice.innerHTML =
-      "No AI API key configured yet. Add a <strong>Gemini</strong>, <strong>OpenAI</strong>, or " +
-      "<strong>Anthropic</strong> API key in <a href=\"#\" id=\"link-open-settings-ai\" class=\"effort-link\">Settings → Integrations</a> " +
+      "No AI provider configured yet. Add a <strong>Gemini</strong>, <strong>OpenAI</strong>, " +
+      "<strong>Anthropic</strong> API key, or a <strong>Local AI (Ollama / LM Studio)</strong> endpoint in " +
+      "<a href=\"#\" id=\"link-open-settings-ai\" class=\"effort-link\">Settings → Integrations</a> " +
       "to enable AI coaching.";
     const link = notice.querySelector("#link-open-settings-ai");
     if (link) {
@@ -3460,43 +3623,96 @@ function renderInsightProviders(providers) {
     }
     notice.classList.remove("hidden");
     genBtn.disabled = true;
-    syncInsightModelSelect();
     return;
   }
 
-  notice.classList.add("hidden");
+  provSel.disabled = false;
+  configured.forEach((p) => {
+    const opt = document.createElement("option");
+    opt.value = p.id;
+    opt.textContent = p.label;
+    provSel.appendChild(opt);
+  });
+
   const savedProv = safeStorageGet("peakpulse-insight-provider", "");
   const chosen = configured.find((p) => p.id === savedProv) || configured[0];
   provSel.value = chosen.id;
   syncInsightModelSelect();
-  updateGenerateButtonState();
 }
 
 function syncInsightModelSelect() {
   const provId = document.getElementById("insight-provider").value;
   const modelSel = document.getElementById("insight-model");
-  const spec = state.insightProviders.find((p) => p.id === provId);
+  const notice = document.getElementById("insight-provider-notice");
+  const spec = state.insightProviders.find((p) => p.id === provId && p.configured);
   modelSel.innerHTML = "";
   if (!spec) {
     modelSel.disabled = true;
+    updateGenerateButtonState();
     return;
   }
-  modelSel.disabled = !spec.configured;
-  (spec.models || []).forEach((m) => {
+
+  const models = spec.models || [];
+  if (models.length === 0) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "No models found";
+    opt.disabled = true;
+    opt.selected = true;
+    modelSel.appendChild(opt);
+    modelSel.disabled = true;
+
+    if (spec.id === "local") {
+      const target = escapeHtml(spec.base_url || "local server");
+      const reason = spec.reachable
+        ? `Connected to <strong>${target}</strong>, but no local models are installed yet.`
+        : `Local AI server at <strong>${target}</strong> is unreachable. Start Ollama / LM Studio and `;
+      notice.innerHTML =
+        `${reason}` +
+        (spec.reachable ? " Pull/load a model and " : "") +
+        `<a href="#" id="link-retry-local-models" class="effort-link">refresh</a> or check ` +
+        `<a href="#" id="link-open-settings-ai" class="effort-link">Settings → Integrations</a>.`;
+      const retryLink = notice.querySelector("#link-retry-local-models");
+      if (retryLink) {
+        retryLink.addEventListener("click", (e) => {
+          e.preventDefault();
+          loadInsights().catch(console.error);
+        });
+      }
+      const settingsLink = notice.querySelector("#link-open-settings-ai");
+      if (settingsLink) {
+        settingsLink.addEventListener("click", (e) => {
+          e.preventDefault();
+          switchView("settings");
+        });
+      }
+      notice.classList.remove("hidden");
+    }
+    updateGenerateButtonState();
+    return;
+  }
+
+  notice.classList.add("hidden");
+  modelSel.disabled = false;
+  models.forEach((m) => {
     const opt = document.createElement("option");
     opt.value = m;
     opt.textContent = m;
     modelSel.appendChild(opt);
   });
   const savedModel = safeStorageGet(`peakpulse-insight-model-${provId}`, "");
-  modelSel.value = spec.models.includes(savedModel) ? savedModel : spec.default_model;
+  modelSel.value = models.includes(savedModel) ? savedModel : (spec.default_model || models[0]);
+  updateGenerateButtonState();
 }
 
 function updateGenerateButtonState() {
   const genBtn = document.getElementById("btn-insight-generate");
-  const hasConfigured = state.insightProviders.some((p) => p.configured);
+  const provId = document.getElementById("insight-provider").value;
+  const modelVal = document.getElementById("insight-model").value;
+  const hasConfigured = Boolean(provId) && state.insightProviders.some((p) => p.id === provId && p.configured);
+  const hasModel = Boolean(modelVal);
   const hasActivities = (state.insightsData?.context?.total_activities_all_time || 0) > 0;
-  genBtn.disabled = state.insightsGenerating || !hasConfigured || !hasActivities;
+  genBtn.disabled = state.insightsGenerating || !hasConfigured || !hasModel || !hasActivities;
   genBtn.textContent = state.insightsGenerating ? "Analyzing..." : "Generate Coach Insight";
 }
 
@@ -3590,9 +3806,10 @@ function renderSelectedInsight() {
   const d7 = ds.last_7d || {};
   const d30 = ds.last_30d || {};
   const d365 = ds.last_365d || {};
+  const providerDisplay = item.provider === "local" ? "Local AI" : item.provider;
   const chips = [
     `<span class="insight-chip">Generated <strong>${escapeHtml(fmtDateTimeLocal(item.generated_at))}</strong></span>`,
-    `<span class="insight-chip">Model <strong>${escapeHtml(item.provider)} / ${escapeHtml(item.model)}</strong></span>`,
+    `<span class="insight-chip">Model <strong>${escapeHtml(providerDisplay)} / ${escapeHtml(item.model)}</strong></span>`,
     `<span class="insight-chip">Data <strong>7d: ${fmtDist(d7.distance_km || 0, 1)} (${d7.sessions || 0}) · 30d: ${fmtDist(d30.distance_km || 0, 1)} (${d30.sessions || 0}) · 365d: ${fmtDist(d365.distance_km || 0, 1)} (${d365.sessions || 0})</strong></span>`,
   ];
   if (item.latest_activity_date) {
@@ -3600,7 +3817,9 @@ function renderSelectedInsight() {
       `<span class="insight-chip">Latest workout <strong>${escapeHtml(item.latest_activity_date)}</strong></span>`
     );
   }
-  if (item.input_tokens !== null && item.input_tokens !== undefined) {
+  if (item.provider === "local") {
+    chips.push(`<span class="insight-chip">Mode <strong>Offline · 0 cost</strong></span>`);
+  } else if (item.input_tokens !== null && item.input_tokens !== undefined) {
     const outTok = item.output_tokens ?? 0;
     chips.push(
       `<span class="insight-chip">Tokens <strong>${fmtNumber(item.input_tokens)} in / ${fmtNumber(outTok)} out</strong></span>`
@@ -3780,20 +3999,67 @@ async function deleteSelectedInsight() {
   }
 }
 
+// ---------- Update Notifier ----------
+
+function applyUpdateStatus(info) {
+  state.updateInfo = info || null;
+  const btn = document.getElementById("sidebar-github-link");
+  const label = document.getElementById("sidebar-github-label");
+  if (!btn || !label) return;
+
+  if (info && info.update_available) {
+    const versionTag = info.latest_version ? `v${String(info.latest_version).replace(/^v/i, "")}` : "new version";
+    btn.classList.add("update-available");
+    label.textContent = "Update Available";
+    btn.title = `Update available (${versionTag}) — Open release on GitHub`;
+  } else {
+    btn.classList.remove("update-available");
+    label.textContent = "GitHub";
+    btn.title = "Open PeakPulse on GitHub";
+  }
+}
+
+async function checkForUpdates() {
+  if (state.settings.update_check_enabled === false) {
+    applyUpdateStatus(null);
+    return;
+  }
+  try {
+    const data = await apiGet("/api/update-check");
+    applyUpdateStatus(data);
+  } catch {
+    // Offline or GitHub API unreachable — keep default GitHub button silently
+  }
+}
+
 // ---------- Init ----------
 
 function initApp() {
   // Attach all UI handlers first so navigation and buttons always work
-  const openGithubRepo = (e) => {
-    e.preventDefault();
-    apiPost("/api/open-repo").catch(() => {
-      window.open("https://github.com/carloaugx/peakpulse", "_blank", "noopener,noreferrer");
+  const openExternalGithub = (url) => {
+    const targetUrl = url || "https://github.com/carloaugx/peakpulse";
+    apiPost("/api/open-repo", { url: targetUrl }).catch(() => {
+      window.open(targetUrl, "_blank", "noopener,noreferrer");
     });
   };
   const brandLink = document.getElementById("brand-link");
-  if (brandLink) brandLink.addEventListener("click", openGithubRepo);
+  if (brandLink) {
+    brandLink.addEventListener("click", (e) => {
+      e.preventDefault();
+      openExternalGithub("https://github.com/carloaugx/peakpulse");
+    });
+  }
   const sidebarGithubLink = document.getElementById("sidebar-github-link");
-  if (sidebarGithubLink) sidebarGithubLink.addEventListener("click", openGithubRepo);
+  if (sidebarGithubLink) {
+    sidebarGithubLink.addEventListener("click", (e) => {
+      e.preventDefault();
+      const releaseUrl =
+        state.updateInfo && state.updateInfo.update_available && state.updateInfo.release_url
+          ? state.updateInfo.release_url
+          : "https://github.com/carloaugx/peakpulse";
+      openExternalGithub(releaseUrl);
+    });
+  }
 
   if (window.matchMedia) {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
@@ -4064,6 +4330,9 @@ function initApp() {
   document.getElementById("btn-toggle-ai-panel").addEventListener("click", () => {
     setIntegrationPanelOpen("ai", !intPanelState.aiOpen);
   });
+  document.getElementById("btn-toggle-local-ai-panel").addEventListener("click", () => {
+    setIntegrationPanelOpen("localAi", !intPanelState.localAiOpen);
+  });
   document.getElementById("btn-int-save-strava").addEventListener("click", () => {
     saveStravaCredentials().catch((err) => setStravaIntegrationMessage(err.message, "err"));
   });
@@ -4099,6 +4368,15 @@ function initApp() {
   });
   document.getElementById("btn-clear-anthropic").addEventListener("click", () => {
     clearAiKey("anthropic").catch((err) => alert(err.message));
+  });
+  document.getElementById("btn-int-save-local-ai").addEventListener("click", () => {
+    saveLocalAiConfig().catch((err) => setLocalAiIntegrationMessage(err.message, "err"));
+  });
+  document.getElementById("btn-int-test-local-ai").addEventListener("click", () => {
+    testLocalAiConnection().catch((err) => setLocalAiIntegrationMessage(err.message, "err"));
+  });
+  document.getElementById("btn-clear-local-ai").addEventListener("click", () => {
+    clearLocalAiConfig().catch((err) => setLocalAiIntegrationMessage(err.message, "err"));
   });
 
   document.getElementById("btn-photos-sync-now").addEventListener("click", () => triggerSync("delta"));
@@ -4147,6 +4425,45 @@ function initApp() {
     state.settings.insights_enabled = enabled;
     applyInsightsVisibility();
     persistSettings({ insights_enabled: enabled }).catch((err) => alert(err.message));
+  });
+
+  document.getElementById("set-ai-cloud-timeout").addEventListener("change", (e) => {
+    const raw = parseInt(e.target.value, 10);
+    const val = Number.isFinite(raw) ? Math.max(15, Math.min(1800, raw)) : 150;
+    e.target.value = String(val);
+    state.settings.ai_cloud_timeout_sec = val;
+    apiPost("/api/settings", { ai_cloud_timeout_sec: val })
+      .then((res) => {
+        applyLoadedSettings(res);
+        flashIntegrationsSaved();
+      })
+      .catch((err) => alert(err.message));
+  });
+
+  document.getElementById("set-ai-local-timeout").addEventListener("change", (e) => {
+    const raw = parseInt(e.target.value, 10);
+    const val = Number.isFinite(raw) ? Math.max(30, Math.min(3600, raw)) : 600;
+    e.target.value = String(val);
+    state.settings.ai_local_timeout_sec = val;
+    apiPost("/api/settings", { ai_local_timeout_sec: val })
+      .then((res) => {
+        applyLoadedSettings(res);
+        flashIntegrationsSaved();
+      })
+      .catch((err) => alert(err.message));
+  });
+
+  document.getElementById("set-update-check-enabled").addEventListener("change", (e) => {
+    const enabled = e.target.checked;
+    state.settings.update_check_enabled = enabled;
+    if (!enabled) {
+      applyUpdateStatus(null);
+    }
+    persistSettings({ update_check_enabled: enabled })
+      .then(() => {
+        if (enabled) checkForUpdates();
+      })
+      .catch((err) => alert(err.message));
   });
 
   document.getElementById("set-auto-sync").addEventListener("change", (e) => {
@@ -4198,6 +4515,7 @@ function initApp() {
         .catch(() => {});
       loadStatus().catch(console.error);
       connectSyncEvents();
+      checkForUpdates();
     });
 }
 

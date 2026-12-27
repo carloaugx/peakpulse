@@ -489,3 +489,154 @@ def test_secrets_store_aes_gcm_and_integrations_api(tmp_path: Path, monkeypatch)
     assert client.get("/assets/icon.svg").status_code == 200
     assert client.get("/static/vendor/echarts.min.js").status_code == 200
     assert client.get("/static/vendor/leaflet.js").status_code == 200
+
+
+def test_window_geometry_persistence(tmp_path: Path) -> None:
+    from peakpulse.desktop import _load_window_geometry, _save_window_geometry
+
+    geom_path = tmp_path / "window.json"
+    # Missing file falls back to monitor-derived defaults
+    initial = _load_window_geometry(geom_path, fallback_w=1440, fallback_h=900)
+    assert initial == {"version": 6, "width": 1440, "height": 900, "maximized": False}
+
+    # Save floating resize and reload
+    _save_window_geometry(geom_path, 1220, 780, maximized=False)
+    reloaded = _load_window_geometry(geom_path, fallback_w=1440, fallback_h=900)
+    assert reloaded == {"version": 6, "width": 1220, "height": 780, "maximized": False}
+
+    # Save maximized state preserving floating dimensions
+    _save_window_geometry(geom_path, 1220, 780, maximized=True)
+    reloaded_max = _load_window_geometry(geom_path, fallback_w=1440, fallback_h=900)
+    assert reloaded_max == {"version": 6, "width": 1220, "height": 780, "maximized": True}
+
+    # Legacy schema versions are ignored cleanly
+    geom_path.write_text('{"version": 5, "width": 1830, "height": 947, "maximized": true}', encoding="utf-8")
+    migrated = _load_window_geometry(geom_path, fallback_w=1280, fallback_h=820)
+    assert migrated == {"version": 6, "width": 1280, "height": 820, "maximized": False}
+
+
+def test_update_notifier_version_comparison_and_api(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from peakpulse.web import app as web_app_mod
+    from peakpulse.web.app import (
+        GITHUB_RELEASES_PAGE_URL,
+        GITHUB_REPO_URL,
+        _sanitize_github_url,
+        is_newer_version,
+    )
+
+    # 1. Version comparison edge cases
+    assert is_newer_version("v0.9.0", "0.8.0") is True
+    assert is_newer_version("0.8.1", "0.8.0") is True
+    assert is_newer_version("v1.0", "0.8.0") is True
+    assert is_newer_version("0.8.0", "0.8.0") is False
+    assert is_newer_version("v0.8.0", "0.8.0") is False
+    assert is_newer_version("0.7.9", "0.8.0") is False
+    assert is_newer_version("0.9.0", "0.9.0-rc.1") is True
+    assert is_newer_version("0.9.0-rc.1", "0.9.0") is False
+    assert is_newer_version("invalid", "0.8.0") is False
+
+    # 2. URL sanitization blocks arbitrary external hosts
+    release_url = f"{GITHUB_REPO_URL}/releases/tag/v0.9.0"
+    assert _sanitize_github_url(GITHUB_REPO_URL) == GITHUB_REPO_URL
+    assert _sanitize_github_url(release_url) == release_url
+    assert _sanitize_github_url("https://evil.example/peakpulse") == GITHUB_REPO_URL
+    assert _sanitize_github_url(f"{GITHUB_REPO_URL}.evil.com/releases") == GITHUB_REPO_URL
+
+    # 3. /api/update-check with mocked GitHub release + cache behavior
+    monkeypatch.setenv("PEAKPULSE_DISABLE_KEYRING", "1")
+    monkeypatch.setattr(web_app_mod, "APP_VERSION", "0.8.0")
+    calls = {"count": 0}
+    mock_release: dict[str, object] | None = {
+        "tag_name": "v0.9.0",
+        "version": "0.9.0",
+        "html_url": release_url,
+        "release_name": "PeakPulse v0.9.0",
+    }
+
+    def fake_fetch(timeout: float = 4.0):
+        calls["count"] += 1
+        return mock_release
+
+    monkeypatch.setattr(web_app_mod, "_fetch_latest_github_release", fake_fetch)
+
+    settings = Settings(client_id=None, client_secret=None, data_dir=tmp_path / "upd_data")
+    app = create_app(settings, enable_startup_sync=False)
+    client = TestClient(app)
+
+    r1 = client.get("/api/update-check")
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["current_version"] == "0.8.0"
+    assert d1["latest_version"] == "0.9.0"
+    assert d1["update_available"] is True
+    assert d1["release_url"] == release_url
+    assert calls["count"] == 1
+
+    # Cached response does not re-fetch
+    r2 = client.get("/api/update-check")
+    assert r2.status_code == 200
+    assert r2.json() == d1
+    assert calls["count"] == 1
+
+    # Same version -> update_available is False (force refresh)
+    mock_release = {
+        "tag_name": "v0.8.0",
+        "version": "0.8.0",
+        "html_url": f"{GITHUB_REPO_URL}/releases/tag/v0.8.0",
+        "release_name": "PeakPulse v0.8.0",
+    }
+    r3 = client.get("/api/update-check?force=true")
+    assert r3.status_code == 200
+    assert r3.json()["update_available"] is False
+    assert calls["count"] == 2
+
+    # Offline / network failure -> fails gracefully
+    mock_release = None
+    r4 = client.get("/api/update-check?force=true")
+    assert r4.status_code == 200
+    d4 = r4.json()
+    assert d4["update_available"] is False
+    assert d4["latest_version"] is None
+    assert d4["release_url"] == GITHUB_RELEASES_PAGE_URL
+    assert calls["count"] == 3
+
+    # Settings toggle: default ON, disabling skips GitHub fetch completely
+    assert client.get("/api/settings").json()["update_check_enabled"] is True
+    mock_release = {
+        "tag_name": "v0.9.0",
+        "version": "0.9.0",
+        "html_url": release_url,
+        "release_name": "PeakPulse v0.9.0",
+    }
+    s_off = client.post("/api/settings", json={"update_check_enabled": False})
+    assert s_off.status_code == 200
+    assert s_off.json()["update_check_enabled"] is False
+    r_disabled = client.get("/api/update-check?force=true")
+    assert r_disabled.status_code == 200
+    assert r_disabled.json()["enabled"] is False
+    assert r_disabled.json()["update_available"] is False
+    assert calls["count"] == 3  # no outbound request made when disabled
+
+    s_on = client.post("/api/settings", json={"update_check_enabled": True})
+    assert s_on.status_code == 200
+    assert s_on.json()["update_check_enabled"] is True
+    r_reenabled = client.get("/api/update-check?force=true")
+    assert r_reenabled.status_code == 200
+    assert r_reenabled.json()["enabled"] is True
+    assert r_reenabled.json()["update_available"] is True
+    assert calls["count"] == 4
+
+    # 4. /api/open-repo opens release URL when valid, sanitizes untrusted URLs
+    opened: list[str] = []
+    monkeypatch.setattr(web_app_mod.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(web_app_mod.webbrowser, "open", lambda u: opened.append(u) or True)
+
+    assert client.post("/api/open-repo").json()["url"] == GITHUB_REPO_URL
+    assert client.post("/api/open-repo", json={"url": release_url}).json()["url"] == release_url
+    assert (
+        client.post("/api/open-repo", json={"url": "https://evil.example/phish"}).json()["url"]
+        == GITHUB_REPO_URL
+    )
+    assert opened == [GITHUB_REPO_URL, release_url, GITHUB_REPO_URL]

@@ -52,6 +52,8 @@ class Settings:
     gemini_api_key: str | None = None
     openai_api_key: str | None = None
     anthropic_api_key: str | None = None
+    local_ai_base_url: str | None = None
+    local_ai_api_key: str | None = None
     config_dir: Path | None = None
 
     @property
@@ -105,5 +107,7 @@ def load_settings(data_dir: Path | None = None) -> Settings:
         gemini_api_key=_pick("GEMINI_API_KEY"),
         openai_api_key=_pick("OPENAI_API_KEY"),
         anthropic_api_key=_pick("ANTHROPIC_API_KEY"),
+        local_ai_base_url=_pick("LOCAL_AI_BASE_URL"),
+        local_ai_api_key=_pick("LOCAL_AI_API_KEY"),
         config_dir=resolved_config,
     )

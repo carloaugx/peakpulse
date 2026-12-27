@@ -14,8 +14,10 @@ from peakpulse.coach import (
     CoachError,
     CoachResult,
     build_prompt_payload,
+    discover_local_models,
     generate_coach_insight,
     list_providers,
+    normalize_local_ai_base_url,
 )
 from peakpulse.config import Settings
 from peakpulse.storage import Storage
@@ -260,6 +262,7 @@ def test_coach_multi_provider_mocked(tmp_path: Path, provider: str) -> None:
         gemini_api_key="test-gem",
         openai_api_key="test-oai",
         anthropic_api_key="test-ant",
+        local_ai_base_url="http://localhost:11434",
     )
     providers = list_providers(settings)
     assert all(p["configured"] for p in providers)
@@ -438,6 +441,216 @@ def test_records_analytics_and_api(tmp_path: Path) -> None:
     assert efforts["5K"]["all_time_best"]["elapsed_time"] == 1250
     assert len(efforts["5K"]["all_time_top3"]) == 2
     assert efforts["5K"]["all_time_top3"][1]["elapsed_time"] == 1280
+
+
+def test_local_ai_discovery_ollama_and_openai_compat() -> None:
+    # URL validation
+    assert normalize_local_ai_base_url("http://localhost:11434/") == "http://localhost:11434"
+    with pytest.raises(CoachError):
+        normalize_local_ai_base_url("ftp://localhost:11434")
+
+    # 1. Ollama /api/tags discovery (filters out embedding models)
+    def ollama_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/tags"
+        return httpx.Response(
+            200,
+            json={
+                "models": [
+                    {"name": "nomic-embed-text:latest"},
+                    {"name": "llama3.2:latest"},
+                    {"name": "qwen2.5:14b-instruct"},
+                ]
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(ollama_handler)) as client:
+        res = discover_local_models("http://localhost:11434", http_client=client, use_cache=False)
+    assert res["reachable"] is True
+    assert res["backend"] == "ollama"
+    assert res["models"] == ["llama3.2:latest", "qwen2.5:14b-instruct"]
+
+    # 2. OpenAI-compatible /v1/models discovery (e.g. LM Studio with optional Bearer key)
+    def lmstudio_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/models"
+        assert request.headers["authorization"] == "Bearer local-secret"
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"id": "lmstudio-community/Meta-Llama-3.1-8B-Instruct-GGUF"},
+                    {"id": "text-embedding-nomic-embed-text-v1.5"},
+                ]
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(lmstudio_handler)) as client:
+        res2 = discover_local_models(
+            "http://localhost:1234/v1",
+            api_key="local-secret",
+            http_client=client,
+            use_cache=False,
+        )
+    assert res2["reachable"] is True
+    assert res2["backend"] == "openai_compat"
+    assert res2["models"] == ["lmstudio-community/Meta-Llama-3.1-8B-Instruct-GGUF"]
+
+
+def test_local_ai_generation_openai_retry_and_ollama_fallback(tmp_path: Path) -> None:
+    ref_epoch = int(time.time())
+    with _seed_storage(tmp_path, ref_epoch) as storage:
+        ctx = storage.get_insight_context(sport="Run", now_epoch=ref_epoch)
+
+    settings = Settings(
+        client_id=None,
+        client_secret=None,
+        data_dir=tmp_path,
+        local_ai_base_url="http://localhost:11434",
+    )
+
+    # Case A: /v1/chat/completions rejects response_format with 400, retry without succeeds
+    calls: list[dict] = []
+
+    def retry_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        if "response_format" in body:
+            return httpx.Response(400, json={"error": {"message": "response_format not supported"}})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": json.dumps(SAMPLE_REPORT_JSON)}}],
+                "usage": {"prompt_tokens": 500, "completion_tokens": 200},
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(retry_handler)) as client:
+        res = generate_coach_insight(
+            settings=settings,
+            context=ctx,
+            provider="local",
+            model="qwen2.5:14b-instruct",
+            language="it",
+            http_client=client,
+        )
+    assert len(calls) == 3
+    assert calls[0]["response_format"]["type"] == "json_schema"
+    assert calls[1]["response_format"]["type"] == "json_object"
+    assert "response_format" not in calls[2]
+    assert res.provider == "local"
+    assert res.model == "qwen2.5:14b-instruct"
+    assert res.report["headline"] == SAMPLE_REPORT_JSON["headline"]
+
+    # Case B: /v1/chat/completions returns 404 -> falls back to Ollama /api/chat
+    def ollama_fallback_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/chat/completions":
+            return httpx.Response(404, text="Not Found")
+        assert request.url.path == "/api/chat"
+        return httpx.Response(
+            200,
+            json={
+                "message": {"role": "assistant", "content": json.dumps(SAMPLE_REPORT_JSON)},
+                "prompt_eval_count": 420,
+                "eval_count": 180,
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(ollama_fallback_handler)) as client:
+        res2 = generate_coach_insight(
+            settings=settings,
+            context=ctx,
+            provider="local",
+            model="llama3.2:latest",
+            language="en",
+            http_client=client,
+        )
+    assert res2.provider == "local"
+    assert res2.input_tokens == 420
+    assert res2.output_tokens == 180
+
+
+def test_local_ai_integrations_and_insights_api(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("PEAKPULSE_DISABLE_KEYRING", "1")
+    ref_epoch = int(time.time())
+    with _seed_storage(tmp_path, ref_epoch):
+        pass
+
+    settings = Settings(client_id=None, client_secret=None, data_dir=tmp_path)
+    app = create_app(settings=settings, enable_startup_sync=False)
+    client = TestClient(app)
+
+    # Save Local AI URL via /api/integrations
+    r_save = client.post(
+        "/api/integrations",
+        json={"local_ai_base_url": "http://localhost:11434/"},
+    )
+    assert r_save.status_code == 200
+    body = r_save.json()
+    assert body["ai"]["local"]["configured"] is True
+    assert body["ai"]["local"]["base_url"] == "http://localhost:11434"
+
+    # Invalid URL is rejected with 400
+    r_bad = client.post("/api/integrations", json={"local_ai_base_url": "not-a-url"})
+    assert r_bad.status_code == 400
+
+    # Test & Discover endpoint
+    fake_disc = {
+        "reachable": True,
+        "base_url": "http://localhost:11434",
+        "backend": "ollama",
+        "models": ["llama3.2:latest"],
+        "error": None,
+    }
+    with patch("peakpulse.web.app.discover_local_models", return_value=fake_disc):
+        r_test = client.post("/api/integrations/local-ai/test", json={})
+    assert r_test.status_code == 200
+    assert r_test.json()["ok"] is True
+    assert r_test.json()["models"] == ["llama3.2:latest"]
+
+    # GET /api/insights includes configured local provider with discovered models
+    with patch("peakpulse.coach.discover_local_models", return_value=fake_disc):
+        r_ins = client.get("/api/insights", params={"sport": "Run"})
+    assert r_ins.status_code == 200
+    local_prov = next(p for p in r_ins.json()["providers"] if p["id"] == "local")
+    assert local_prov["configured"] is True
+    assert local_prov["models"] == ["llama3.2:latest"]
+    assert local_prov["default_model"] == "llama3.2:latest"
+
+    # Clear Local AI URL
+    r_clr = client.post("/api/integrations", json={"local_ai_base_url": ""})
+    assert r_clr.status_code == 200
+    assert r_clr.json()["ai"]["local"]["configured"] is False
+
+    # Configurable AI timeouts in /api/settings (defaults 150s cloud / 600s local)
+    r_set0 = client.get("/api/settings")
+    assert r_set0.status_code == 200
+    assert r_set0.json()["ai_cloud_timeout_sec"] == 150
+    assert r_set0.json()["ai_local_timeout_sec"] == 600
+
+    r_set1 = client.post(
+        "/api/settings",
+        json={"ai_cloud_timeout_sec": 240, "ai_local_timeout_sec": 900},
+    )
+    assert r_set1.status_code == 200
+    assert r_set1.json()["ai_cloud_timeout_sec"] == 240
+    assert r_set1.json()["ai_local_timeout_sec"] == 900
+
+    # Verify /api/insights/generate passes the configured timeout_seconds
+    fake_res = CoachResult(
+        provider="local",
+        model="llama3.2:latest",
+        report=SAMPLE_REPORT_JSON,
+        input_tokens=500,
+        output_tokens=200,
+    )
+    with patch("peakpulse.web.app.generate_coach_insight", return_value=fake_res) as mock_gen:
+        r_gen = client.post(
+            "/api/insights/generate",
+            json={"sport": "Run", "provider": "local", "model": "llama3.2:latest", "language": "it"},
+        )
+    assert r_gen.status_code == 200
+    assert mock_gen.call_args.kwargs["timeout_seconds"] == 900.0
+
+
 
 
 

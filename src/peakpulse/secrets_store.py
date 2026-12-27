@@ -20,6 +20,8 @@ ALLOWED_SECRET_KEYS: tuple[str, ...] = (
     "GEMINI_API_KEY",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
+    "LOCAL_AI_BASE_URL",
+    "LOCAL_AI_API_KEY",
 )
 
 

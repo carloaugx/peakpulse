@@ -6,7 +6,7 @@
   <title>PeakPulse</title>
   <link rel="icon" type="image/png" href="/assets/icon.png" />
   <link rel="stylesheet" href="/static/vendor/leaflet.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=15" />
+  <link rel="stylesheet" href="/static/styles.css?v=16" />
   <script src="/static/vendor/echarts.min.js"></script>
   <script src="/static/vendor/leaflet.js"></script>
   <script src="/static/vendor/leaflet-heat.js"></script>
@@ -115,7 +115,7 @@
             <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4" />
             <path d="M9 18c-4.51 2-5-2-7-2" />
           </svg>
-          <span>GitHub</span>
+          <span id="sidebar-github-label">GitHub</span>
         </button>
       </div>
     </aside>
@@ -987,11 +987,11 @@
               </div>
             </div>
 
-            <!-- AI Coach API Keys (compact collapsible row) -->
+            <!-- Cloud AI (compact collapsible row) -->
             <div class="integrations-section">
               <div class="int-collapse-head">
                 <div class="int-collapse-summary">
-                  <span class="setting-title">AI Coach API Keys</span>
+                  <span class="setting-title">Cloud AI (Gemini, OpenAI, Anthropic)</span>
                   <span id="int-ai-summary" class="badge badge-idle">Not set</span>
                 </div>
                 <button type="button" id="btn-toggle-ai-panel" class="effort-expand-btn" aria-expanded="false">
@@ -1055,6 +1055,25 @@
                       <button type="button" id="btn-clear-anthropic" class="btn btn-secondary btn-sm hidden">Clear</button>
                     </div>
                   </div>
+
+                  <div class="int-ai-row">
+                    <div class="int-ai-meta">
+                      <span class="int-ai-name">Request timeout</span>
+                    </div>
+                    <div class="int-ai-controls settings-number-wrap">
+                      <input
+                        type="number"
+                        id="set-ai-cloud-timeout"
+                        class="search-input settings-number-input"
+                        min="15"
+                        max="1800"
+                        step="10"
+                        value="150"
+                        aria-label="Cloud AI request timeout in seconds"
+                      />
+                      <span class="muted">sec (15–1800)</span>
+                    </div>
+                  </div>
                 </div>
 
                 <div class="int-actions-row">
@@ -1062,6 +1081,82 @@
                     Save AI Keys
                   </button>
                 </div>
+              </div>
+            </div>
+
+            <!-- Local AI (Ollama / OpenAI-compatible) -->
+            <div class="integrations-section">
+              <div class="int-collapse-head">
+                <div class="int-collapse-summary">
+                  <span class="setting-title">Local AI (Ollama / LM Studio)</span>
+                  <span id="int-local-ai-summary" class="badge badge-idle">Optional · Not set</span>
+                </div>
+                <button type="button" id="btn-toggle-local-ai-panel" class="effort-expand-btn" aria-expanded="false">
+                  Edit &#9662;
+                </button>
+              </div>
+
+              <div id="int-local-ai-body" class="int-collapse-body hidden">
+                <div class="setting-desc">
+                  Run AI Coach 100% offline with zero token costs via Ollama (<code>http://localhost:11434</code>),
+                  LM Studio (<code>http://localhost:1234/v1</code>), or any OpenAI-compatible local server.
+                  Installed models are discovered automatically.
+                </div>
+
+                <div class="integrations-grid">
+                  <label class="int-field">
+                    <span>Base URL</span>
+                    <input
+                      type="text"
+                      id="int-local-ai-url"
+                      class="search-input int-input"
+                      autocomplete="off"
+                      placeholder="http://localhost:11434"
+                    />
+                  </label>
+                  <label class="int-field">
+                    <span>API Key <span class="muted">(optional)</span> <span id="int-local-ai-key-hint" class="muted"></span></span>
+                    <input
+                      type="password"
+                      id="int-local-ai-key"
+                      class="search-input int-input"
+                      autocomplete="new-password"
+                      placeholder="Leave blank for Ollama / LM Studio"
+                    />
+                  </label>
+                </div>
+
+                <div class="int-ai-row">
+                  <div class="int-ai-meta">
+                    <span class="int-ai-name">Request timeout</span>
+                  </div>
+                  <div class="int-ai-controls settings-number-wrap">
+                    <input
+                      type="number"
+                      id="set-ai-local-timeout"
+                      class="search-input settings-number-input"
+                      min="30"
+                      max="3600"
+                      step="30"
+                      value="600"
+                      aria-label="Local AI request timeout in seconds"
+                    />
+                    <span class="muted">sec (30–3600)</span>
+                  </div>
+                </div>
+
+                <div class="int-actions-row">
+                  <button type="button" id="btn-int-save-local-ai" class="btn btn-primary btn-sm">
+                    Save Local AI
+                  </button>
+                  <button type="button" id="btn-int-test-local-ai" class="btn btn-secondary btn-sm">
+                    Test &amp; Discover Models
+                  </button>
+                  <button type="button" id="btn-clear-local-ai" class="btn btn-secondary btn-sm hidden">
+                    Clear
+                  </button>
+                </div>
+                <div id="int-local-ai-msg" class="int-msg hidden"></div>
               </div>
             </div>
           </div>
@@ -1167,12 +1262,27 @@
                 </label>
               </div>
             </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-title">Check for updates</div>
+                <div class="setting-desc">
+                  Check GitHub Releases at startup and highlight the footer button when a new version is available.
+                </div>
+              </div>
+              <div class="setting-control">
+                <label class="toggle-switch" aria-label="Check for updates">
+                  <input type="checkbox" id="set-update-check-enabled" checked />
+                  <span class="toggle-track"></span>
+                </label>
+              </div>
+            </div>
           </div>
         </div>
       </section>
     </main>
   </div>
 
-  <script src="/static/app.js?v=23"></script>
+  <script src="/static/app.js?v=25"></script>
 </body>
 </html>
