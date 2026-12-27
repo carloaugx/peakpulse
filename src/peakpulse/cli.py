@@ -8,16 +8,17 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from peakpulse.auth import build_authorize_url, run_local_oauth_flow
+from peakpulse.auth import build_authorize_url, load_tokens, run_local_oauth_flow
 from peakpulse.client import StravaClient
 from peakpulse.config import load_settings
 from peakpulse.desktop import install_linux_desktop_entry, launch_desktop_app
+from peakpulse.garmin_client import GarminPersonalClient
 from peakpulse.storage import Storage
-from peakpulse.sync import run_sync
+from peakpulse.sync import SyncReport, run_sync, run_wellness_sync
 
 app = typer.Typer(
     name="peakpulse",
-    help="PeakPulse — Local incremental sync of Strava data (SQLite + Parquet).",
+    help="PeakPulse — Local-first endurance analytics, Garmin health sync, and AI coach (SQLite + Parquet).",
     no_args_is_help=True,
 )
 console = Console()
@@ -97,6 +98,12 @@ def sync(
     no_streams: bool = typer.Option(
         False, "--no-streams", help="Skip fetching per-second activity streams."
     ),
+    wellness_only: bool = typer.Option(
+        False, "--wellness-only", help="Only sync daily Health metrics from Garmin Connect Personal API."
+    ),
+    no_wellness: bool = typer.Option(
+        False, "--no-wellness", help="Skip syncing daily Health metrics from Garmin Connect Personal API."
+    ),
     limit: Optional[int] = typer.Option(
         None,
         "--limit",
@@ -120,22 +127,43 @@ def sync(
     include_streams = not summary_only and not no_streams
 
     try:
-        with Storage(settings.db_path, settings.streams_dir) as storage, StravaClient(
-            settings
-        ) as client:
-            photos_enabled = storage.get_sync_state("photos_enabled") == "true"
-            report = run_sync(
-                client=client,
-                storage=storage,
-                console=console,
-                full=full,
-                lookback_days=lookback_days,
-                include_details=include_details,
-                include_streams=include_streams,
-                include_photos=(not summary_only and photos_enabled),
-                limit=limit,
-                wait_on_short_limit=wait,
-            )
+        report = SyncReport()
+        with Storage(settings.db_path, settings.streams_dir) as storage:
+            if not wellness_only and load_tokens(settings.tokens_path):
+                with StravaClient(settings) as client:
+                    photos_enabled = storage.get_sync_state("photos_enabled") == "true"
+                    report = run_sync(
+                        client=client,
+                        storage=storage,
+                        console=console,
+                        full=full,
+                        lookback_days=lookback_days,
+                        include_details=include_details,
+                        include_streams=include_streams,
+                        include_photos=(not summary_only and photos_enabled),
+                        limit=limit,
+                        wait_on_short_limit=wait,
+                    )
+            elif not wellness_only and not settings.has_garmin_credentials:
+                raise RuntimeError(
+                    "No sync source configured. Run `peakpulse auth` for Strava or configure Garmin Connect in Settings."
+                )
+
+            if (wellness_only or not no_wellness) and settings.has_garmin_credentials and not report.cancelled:
+                with GarminPersonalClient(settings) as garmin_client:
+                    w_ins, w_upd, _ = run_wellness_sync(
+                        client=garmin_client,
+                        storage=storage,
+                        console=console,
+                        full=full,
+                        lookback_days=max(lookback_days, 14),
+                    )
+                    report.wellness_days_inserted = w_ins
+                    report.wellness_days_updated = w_upd
+            elif wellness_only and not settings.has_garmin_credentials:
+                raise RuntimeError(
+                    "Garmin Connect Personal API Key not configured. Configure it in Settings → Integrations."
+                )
             stats = storage.get_stats()
     except KeyboardInterrupt:
         console.print(
@@ -158,6 +186,11 @@ def sync(
     table.add_row("Per-second points saved", f"{report.stream_points_saved:,}")
     if report.photos_synced or report.photos_downloaded:
         table.add_row("Photos downloaded", str(report.photos_downloaded))
+    if report.wellness_days_inserted or report.wellness_days_updated:
+        table.add_row(
+            "Health days synced",
+            f"+{report.wellness_days_inserted} new, {report.wellness_days_updated} updated",
+        )
     table.add_row("Total local activities", str(stats["total_activities"]))
     table.add_row(
         "Details coverage",
@@ -216,6 +249,8 @@ def status(
     table.add_row("Per-second stream points", f"{stats['total_stream_points']:,}")
     table.add_row("Saved laps", str(stats["laps_count"]))
     table.add_row("Gear items", str(stats["gear_count"]))
+    if stats.get("wellness_days"):
+        table.add_row("Health/Wellness days", str(stats["wellness_days"]))
     table.add_row("Oldest activity", str(stats["oldest_activity"] or "-"))
     table.add_row("Newest activity", str(stats["newest_activity"] or "-"))
     table.add_row("SQLite size", _fmt_bytes(stats["db_bytes"]))

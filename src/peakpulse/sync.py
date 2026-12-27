@@ -4,6 +4,7 @@ import json
 import threading
 import time
 from dataclasses import dataclass
+from datetime import date, timedelta
 from typing import Any, Callable
 
 from rich.console import Console
@@ -17,6 +18,7 @@ from rich.progress import (
 )
 
 from peakpulse.client import RateLimitExceeded, RateLimitInfo, StravaClient
+from peakpulse.garmin_client import GarminPersonalClient
 from peakpulse.storage import Storage
 
 ProgressCallback = Callable[[dict[str, Any]], None]
@@ -32,6 +34,8 @@ class SyncReport:
     stream_points_saved: int = 0
     photos_synced: int = 0
     photos_downloaded: int = 0
+    wellness_days_inserted: int = 0
+    wellness_days_updated: int = 0
     stopped_by_rate_limit: str | None = None  # "short_term" | "daily" | None
     cancelled: bool = False
 
@@ -542,3 +546,101 @@ def run_sync(
 
     _emit_progress({"phase": "idle", "message": "Sync completed"})
     return report
+
+
+def run_wellness_sync(
+    client: GarminPersonalClient,
+    storage: Storage,
+    console: Console,
+    *,
+    full: bool = False,
+    lookback_days: int = 14,
+    stop_event: threading.Event | None = None,
+    on_progress: ProgressCallback | None = None,
+    on_log: LogCallback | None = None,
+) -> tuple[int, int, bool]:
+    """Sync daily Health/Recovery records from Garmin Connect Personal API.
+
+    Returns (inserted_count, updated_count, cancelled).
+    """
+
+    def _emit_log(level: str, text: str) -> None:
+        if on_log:
+            on_log(level, text)
+
+    def _emit_progress(payload: dict[str, Any]) -> None:
+        if on_progress:
+            on_progress(payload)
+
+    today = date.today()
+    latest_str = None if full else storage.get_latest_wellness_date()
+    if latest_str:
+        try:
+            latest_dt = date.fromisoformat(latest_str)
+            oldest_date = min(latest_dt - timedelta(days=max(lookback_days, 1)), today - timedelta(days=27))
+        except ValueError:
+            oldest_date = today - timedelta(days=365)
+        max_empty: int | None = None
+        msg = f"Health sync (Garmin) — Incremental from {oldest_date.isoformat()} to {today.isoformat()}"
+    else:
+        oldest_date = today - timedelta(days=365)
+        max_empty = 3
+        msg = "Health sync (Garmin) — Importing last 12 months of daily health metrics"
+
+    console.print(f"[cyan]{msg}[/cyan]")
+    _emit_log("info", msg)
+    _emit_progress({"phase": "health", "current": 0, "total": 0, "message": msg})
+
+    inserted = 0
+    updated = 0
+    for chunk_start, chunk_end, records in client.iter_health_chunks(
+        oldest_date=oldest_date,
+        newest_date=today,
+        chunk_days=28,
+        max_empty_chunks=max_empty,
+    ):
+        if stop_event and stop_event.is_set():
+            return inserted, updated, True
+
+        for rec in records:
+            if storage.upsert_wellness_day(rec, commit=False):
+                inserted += 1
+            else:
+                updated += 1
+        storage.conn.commit()
+
+        chunk_msg = (
+            f"Garmin Health ({chunk_start.isoformat()} → {chunk_end.isoformat()}): "
+            f"{len(records)} days (+{inserted} new, {updated} updated)"
+        )
+        console.print(f"  {chunk_msg}")
+        _emit_log("info", chunk_msg)
+        _emit_progress(
+            {
+                "phase": "health",
+                "current": inserted + updated,
+                "total": 0,
+                "message": chunk_msg,
+            }
+        )
+
+    # One-time 12-month VO2 Max backfill for existing archives
+    if not (stop_event and stop_event.is_set()) and storage.get_sync_state("garmin_vo2max_backfilled") != "true":
+        try:
+            vo2_records = client.fetch_vo2max_range(today - timedelta(days=365), today)
+            for rec in vo2_records:
+                if storage.upsert_wellness_day(rec, commit=False):
+                    inserted += 1
+                else:
+                    updated += 1
+            storage.conn.commit()
+            if vo2_records:
+                _emit_log("info", f"Garmin VO2 Max backfill: {len(vo2_records)} estimates imported.")
+            storage.set_sync_state("garmin_vo2max_backfilled", "true")
+        except Exception as exc:
+            _emit_log("warning", f"Garmin VO2 Max backfill skipped: {exc}")
+
+    done_msg = f"Garmin Health sync completed: +{inserted} new days, {updated} updated."
+    console.print(f"[green]{done_msg}[/green]")
+    _emit_log("success", done_msg)
+    return inserted, updated, False

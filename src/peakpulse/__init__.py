@@ -1,3 +1,3 @@
-"""PeakPulse — Local incremental Strava sync (SQLite + Parquet)."""
+"""PeakPulse — Local-first endurance training, Garmin health & AI coaching desktop app."""
 
-__version__ = "0.9.0"
+__version__ = "1.0.0"

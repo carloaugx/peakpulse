@@ -33,6 +33,7 @@ from peakpulse.coach import (
     normalize_local_ai_base_url,
 )
 from peakpulse.config import Settings, load_settings
+from peakpulse.garmin_client import GarminAPIError, GarminPersonalClient
 from peakpulse.secrets_store import SecretsStore, mask_secret
 from peakpulse.storage import Storage
 from peakpulse.sync_manager import SyncManager
@@ -132,6 +133,7 @@ class SyncStartRequest(BaseModel):
     lookback_days: int = Field(default=7, ge=0, le=365)
     limit: Optional[int] = Field(default=None, ge=1, le=5000)
     wait_on_short_limit: bool = True
+    wellness_only: bool = False
 
 
 class ResolvePlaceRequest(BaseModel):
@@ -144,7 +146,6 @@ class AppSettingsRequest(BaseModel):
     color_scheme: Optional[Literal["auto", "light", "dark"]] = None
     unit_system: Optional[Literal["metric", "imperial"]] = None
     photos_enabled: Optional[bool] = None
-    insights_enabled: Optional[bool] = None
     update_check_enabled: Optional[bool] = None
     default_sport: Optional[str] = Field(default=None, max_length=80)
     coach_language: Optional[Literal["it", "en"]] = None
@@ -155,11 +156,16 @@ class AppSettingsRequest(BaseModel):
 class IntegrationsUpdateRequest(BaseModel):
     strava_client_id: Optional[str] = Field(default=None, max_length=120)
     strava_client_secret: Optional[str] = Field(default=None, max_length=256)
+    garmin_api_key: Optional[str] = Field(default=None, max_length=512)
     gemini_api_key: Optional[str] = Field(default=None, max_length=256)
     openai_api_key: Optional[str] = Field(default=None, max_length=256)
     anthropic_api_key: Optional[str] = Field(default=None, max_length=256)
     local_ai_base_url: Optional[str] = Field(default=None, max_length=300)
     local_ai_api_key: Optional[str] = Field(default=None, max_length=256)
+
+
+class GarminTestRequest(BaseModel):
+    api_key: Optional[str] = Field(default=None, max_length=512)
 
 
 class LocalAiTestRequest(BaseModel):
@@ -322,6 +328,27 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
     base_settings = settings or load_settings()
     base_settings.ensure_dirs()
     secrets_store = SecretsStore(base_settings.effective_config_dir)
+    initial_stored = secrets_store.load()
+
+    def _non_store_fallback(attr_val: str | None, secret_key: str) -> str | None:
+        # If base_settings inherited this value from SecretsStore at startup (via load_settings),
+        # fall back only to environment variables once the key is cleared from SecretsStore.
+        if secret_key in initial_stored and attr_val == initial_stored[secret_key]:
+            return os.getenv(secret_key) or None
+        return attr_val
+
+    fallback_settings = replace(
+        base_settings,
+        client_id=_non_store_fallback(base_settings.client_id, "STRAVA_CLIENT_ID"),
+        client_secret=_non_store_fallback(base_settings.client_secret, "STRAVA_CLIENT_SECRET"),
+        garmin_api_key=_non_store_fallback(base_settings.garmin_api_key, "GARMIN_API_KEY"),
+        gemini_api_key=_non_store_fallback(base_settings.gemini_api_key, "GEMINI_API_KEY"),
+        openai_api_key=_non_store_fallback(base_settings.openai_api_key, "OPENAI_API_KEY"),
+        anthropic_api_key=_non_store_fallback(base_settings.anthropic_api_key, "ANTHROPIC_API_KEY"),
+        local_ai_base_url=_non_store_fallback(base_settings.local_ai_base_url, "LOCAL_AI_BASE_URL"),
+        local_ai_api_key=_non_store_fallback(base_settings.local_ai_api_key, "LOCAL_AI_API_KEY"),
+    )
+
     settings_lock = threading.Lock()
     settings_ref: list[Settings] = [base_settings]
     sync_manager = SyncManager(base_settings)
@@ -342,14 +369,15 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
         stored = secrets_store.load()
         with settings_lock:
             updated = replace(
-                base_settings,
-                client_id=stored.get("STRAVA_CLIENT_ID") or base_settings.client_id,
-                client_secret=stored.get("STRAVA_CLIENT_SECRET") or base_settings.client_secret,
-                gemini_api_key=stored.get("GEMINI_API_KEY") or base_settings.gemini_api_key,
-                openai_api_key=stored.get("OPENAI_API_KEY") or base_settings.openai_api_key,
-                anthropic_api_key=stored.get("ANTHROPIC_API_KEY") or base_settings.anthropic_api_key,
-                local_ai_base_url=stored.get("LOCAL_AI_BASE_URL") or base_settings.local_ai_base_url,
-                local_ai_api_key=stored.get("LOCAL_AI_API_KEY") or base_settings.local_ai_api_key,
+                fallback_settings,
+                client_id=stored.get("STRAVA_CLIENT_ID") or fallback_settings.client_id,
+                client_secret=stored.get("STRAVA_CLIENT_SECRET") or fallback_settings.client_secret,
+                garmin_api_key=stored.get("GARMIN_API_KEY") or fallback_settings.garmin_api_key,
+                gemini_api_key=stored.get("GEMINI_API_KEY") or fallback_settings.gemini_api_key,
+                openai_api_key=stored.get("OPENAI_API_KEY") or fallback_settings.openai_api_key,
+                anthropic_api_key=stored.get("ANTHROPIC_API_KEY") or fallback_settings.anthropic_api_key,
+                local_ai_base_url=stored.get("LOCAL_AI_BASE_URL") or fallback_settings.local_ai_base_url,
+                local_ai_api_key=stored.get("LOCAL_AI_API_KEY") or fallback_settings.local_ai_api_key,
             )
             settings_ref[0] = updated
             sync_manager.settings = updated
@@ -368,7 +396,6 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
         if unit_system not in ("metric", "imperial"):
             unit_system = "metric"
         photos_enabled = storage.get_sync_state("photos_enabled") == "true"
-        insights_enabled = storage.get_sync_state("insights_enabled") != "false"
         update_check_enabled = storage.get_sync_state("update_check_enabled") != "false"
         default_sport = (storage.get_sync_state("default_sport") or "").strip() or "All"
         coach_language = storage.get_sync_state("coach_language")
@@ -387,12 +414,14 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
 
         ai_cloud_timeout_sec = _parse_timeout("ai_cloud_timeout_sec", 150, 15, 1800)
         ai_local_timeout_sec = _parse_timeout("ai_local_timeout_sec", 600, 30, 3600)
+        cur = _current_settings()
         return {
             "auto_sync_on_startup": auto_sync,
             "color_scheme": color_scheme,
             "unit_system": unit_system,
             "photos_enabled": photos_enabled,
-            "insights_enabled": insights_enabled,
+            "garmin_configured": cur.has_garmin_credentials,
+            "ai_configured": cur.has_ai_credentials,
             "update_check_enabled": update_check_enabled,
             "default_sport": default_sport,
             "coach_language": coach_language,
@@ -409,7 +438,11 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
         with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
             return storage.get_sync_state("photos_enabled") == "true"
 
-    if enable_startup_sync and _get_auto_sync_enabled() and load_tokens(resolved_settings.tokens_path):
+    if (
+        enable_startup_sync
+        and _get_auto_sync_enabled()
+        and (load_tokens(resolved_settings.tokens_path) or resolved_settings.has_garmin_credentials)
+    ):
         def _delayed_startup_sync() -> None:
             time.sleep(2.0)
             if _get_auto_sync_enabled():
@@ -432,7 +465,7 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
     )
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     nominatim_client = httpx.Client(
-        headers={"User-Agent": "PeakPulse/0.9 (local personal sports analytics app)"},
+        headers={"User-Agent": f"PeakPulse/{APP_VERSION} (local personal sports analytics app)"},
         timeout=8.0,
     )
 
@@ -575,6 +608,13 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
     ) -> dict[str, Any]:
         with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
             return storage.get_records_analytics(sport=sport, year=year)
+
+    @app.get("/api/wellness")
+    def api_wellness(
+        days: int = Query(default=90, ge=0, le=3650),
+    ) -> dict[str, Any]:
+        with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
+            return storage.get_wellness_analytics(days=days if days > 0 else None)
 
     @app.get("/api/insights")
     def api_insights(
@@ -908,7 +948,12 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
                 "oauth_error": oauth_error,
                 "authorize_url": oauth_url if oauth_running else None,
             },
+            "garmin": {
+                "configured": cur.has_garmin_credentials,
+                "api_key": _key_status("GARMIN_API_KEY", cur.garmin_api_key, public_id=False),
+            },
             "ai": {
+                "configured": cur.has_ai_credentials,
                 "gemini": _key_status("GEMINI_API_KEY", cur.gemini_api_key),
                 "openai": _key_status("OPENAI_API_KEY", cur.openai_api_key),
                 "anthropic": _key_status("ANTHROPIC_API_KEY", cur.anthropic_api_key),
@@ -936,6 +981,8 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
             updates["STRAVA_CLIENT_ID"] = req.strava_client_id
         if req.strava_client_secret is not None:
             updates["STRAVA_CLIENT_SECRET"] = req.strava_client_secret
+        if req.garmin_api_key is not None:
+            updates["GARMIN_API_KEY"] = req.garmin_api_key
         if req.gemini_api_key is not None:
             updates["GEMINI_API_KEY"] = req.gemini_api_key
         if req.openai_api_key is not None:
@@ -958,6 +1005,26 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
             _reload_settings_from_store()
 
         return {"ok": True, **_build_integrations_payload()}
+
+    @app.post("/api/integrations/garmin/test")
+    def api_test_garmin(req: Optional[GarminTestRequest] = Body(default=None)) -> dict[str, Any]:
+        cur = _current_settings()
+        api_key = (
+            req.api_key.strip()
+            if (req is not None and req.api_key is not None and req.api_key.strip())
+            else cur.garmin_api_key
+        )
+        if not api_key:
+            raise HTTPException(
+                status_code=400,
+                detail="Enter a Garmin Connect Personal API Key first.",
+            )
+        try:
+            with GarminPersonalClient(api_key=api_key) as client:
+                info = client.test_connection()
+            return {"ok": True, **info}
+        except GarminAPIError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
     @app.post("/api/integrations/local-ai/test")
     def api_test_local_ai(req: Optional[LocalAiTestRequest] = Body(default=None)) -> dict[str, Any]:
@@ -1085,10 +1152,6 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
                 storage.set_sync_state(
                     "photos_enabled", "true" if req.photos_enabled else "false"
                 )
-            if req.insights_enabled is not None:
-                storage.set_sync_state(
-                    "insights_enabled", "true" if req.insights_enabled else "false"
-                )
             if req.update_check_enabled is not None:
                 storage.set_sync_state(
                     "update_check_enabled", "true" if req.update_check_enabled else "false"
@@ -1109,13 +1172,15 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
     def api_sync_start(req: SyncStartRequest) -> dict[str, Any]:
         full = req.mode == "full"
         summary_only = req.mode == "summary_only"
-        include_photos = not summary_only and _get_photos_enabled()
+        include_photos = not summary_only and not req.wellness_only and _get_photos_enabled()
         ok, message = sync_manager.start_sync(
             full=full,
             lookback_days=req.lookback_days,
             include_details=not summary_only,
             include_streams=not summary_only,
             include_photos=include_photos,
+            include_wellness=True,
+            wellness_only=req.wellness_only,
             limit=req.limit,
             wait_on_short_limit=req.wait_on_short_limit,
         )

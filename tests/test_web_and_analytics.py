@@ -104,11 +104,12 @@ def test_web_api_overview_activities_streams_and_status(tmp_path: Path) -> None:
     assert r.headers.get("X-Content-Type-Options") == "nosniff"
     assert r.headers.get("X-Frame-Options") == "DENY"
 
-    # Extended persistent settings (color_scheme, unit_system, insights_enabled, default_sport, coach_language)
+    # Extended persistent settings (color_scheme, unit_system, default_sport, coach_language + auto flags)
     cfg = client.get("/api/settings").json()
     assert cfg["color_scheme"] == "auto"
     assert cfg["unit_system"] == "metric"
-    assert cfg["insights_enabled"] is True
+    assert cfg["garmin_configured"] is False
+    assert cfg["ai_configured"] is False
     assert cfg["default_sport"] == "All"
     assert cfg["coach_language"] == "it"
     assert cfg["available_sports"] == ["Run"]
@@ -118,7 +119,6 @@ def test_web_api_overview_activities_streams_and_status(tmp_path: Path) -> None:
         json={
             "color_scheme": "dark",
             "unit_system": "imperial",
-            "insights_enabled": False,
             "default_sport": "Run",
             "coach_language": "en",
         },
@@ -127,7 +127,6 @@ def test_web_api_overview_activities_streams_and_status(tmp_path: Path) -> None:
     u = updated.json()
     assert u["color_scheme"] == "dark"
     assert u["unit_system"] == "imperial"
-    assert u["insights_enabled"] is False
     assert u["default_sport"] == "Run"
     assert u["coach_language"] == "en"
     assert u["auto_sync_on_startup"] is False  # unchanged partial update preserved
@@ -138,7 +137,6 @@ def test_web_api_overview_activities_streams_and_status(tmp_path: Path) -> None:
     persisted = client2.get("/api/settings").json()
     assert persisted["color_scheme"] == "dark"
     assert persisted["unit_system"] == "imperial"
-    assert persisted["insights_enabled"] is False
     assert persisted["default_sport"] == "Run"
     assert persisted["coach_language"] == "en"
     assert persisted["auto_sync_on_startup"] is False

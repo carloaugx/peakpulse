@@ -225,6 +225,40 @@ CREATE TABLE IF NOT EXISTS activity_photos (
 
 CREATE INDEX IF NOT EXISTS idx_activity_photos_activity ON activity_photos(activity_id);
 CREATE INDEX IF NOT EXISTS idx_activity_photos_created ON activity_photos(created_at_local);
+
+CREATE TABLE IF NOT EXISTS wellness_daily (
+    date TEXT PRIMARY KEY,
+    source TEXT NOT NULL DEFAULT 'garmin',
+    resting_hr REAL,
+    hrv REAL,
+    hrv_sdnn REAL,
+    sleep_secs INTEGER,
+    sleep_deep_secs INTEGER,
+    sleep_rem_secs INTEGER,
+    sleep_light_secs INTEGER,
+    sleep_awake_secs INTEGER,
+    sleep_score REAL,
+    sleep_quality INTEGER,
+    readiness REAL,
+    stress INTEGER,
+    fatigue INTEGER,
+    soreness INTEGER,
+    mood INTEGER,
+    weight REAL,
+    steps INTEGER,
+    step_goal INTEGER,
+    ctl REAL,
+    atl REAL,
+    ramp_rate REAL,
+    sp_o2 REAL,
+    respiration REAL,
+    vo2_max REAL,
+    vo2_max_cycling REAL,
+    raw_json TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_wellness_daily_date ON wellness_daily(date);
 """
 
 STREAM_SCHEMA = pa.schema(
@@ -372,6 +406,82 @@ class Storage:
         if self.get_sync_state("place_cache_version") != "5":
             self.conn.execute("DELETE FROM place_cache")
             self.set_sync_state("place_cache_version", "5")
+
+        # Wellness table migrations: add vo2_max columns and re-parse nested Garmin fields once
+        w_cols = {
+            r["name"]
+            for r in self.conn.execute("PRAGMA table_info(wellness_daily)").fetchall()
+        }
+        if "vo2_max" not in w_cols:
+            self.conn.execute("ALTER TABLE wellness_daily ADD COLUMN vo2_max REAL")
+            self.conn.commit()
+        if "vo2_max_cycling" not in w_cols:
+            self.conn.execute("ALTER TABLE wellness_daily ADD COLUMN vo2_max_cycling REAL")
+            self.conn.commit()
+        if "step_goal" not in w_cols:
+            self.conn.execute("ALTER TABLE wellness_daily ADD COLUMN step_goal INTEGER")
+            self.conn.commit()
+        for col_name in ("sleep_deep_secs", "sleep_rem_secs", "sleep_light_secs", "sleep_awake_secs"):
+            if col_name not in w_cols:
+                self.conn.execute(f"ALTER TABLE wellness_daily ADD COLUMN {col_name} INTEGER")
+                self.conn.commit()
+
+        if self.get_sync_state("garmin_health_reparse_v4") != "true":
+            rows = self.conn.execute(
+                "SELECT date, raw_json FROM wellness_daily WHERE source = 'garmin' AND raw_json IS NOT NULL"
+            ).fetchall()
+            if rows:
+                from peakpulse.garmin_client import merge_garmin_health_payloads
+
+                for r in rows:
+                    try:
+                        raw = json.loads(r["raw_json"])
+                    except Exception:
+                        continue
+                    if not isinstance(raw, dict):
+                        continue
+                    reparsed = merge_garmin_health_payloads(
+                        hrv_items=[raw["hrv"]] if isinstance(raw.get("hrv"), dict) else None,
+                        sleep_items=[raw["sleep"]] if isinstance(raw.get("sleep"), dict) else None,
+                        body_battery_items=[raw["body_battery"]] if isinstance(raw.get("body_battery"), dict) else None,
+                        daily_summary_items=[raw["summary"]] if isinstance(raw.get("summary"), dict) else None,
+                        stress_items=[raw["stress"]] if isinstance(raw.get("stress"), dict) else None,
+                        steps_items=[raw["steps"]] if isinstance(raw.get("steps"), dict) else None,
+                        vo2max_items=[raw["vo2max"]] if isinstance(raw.get("vo2max"), dict) else None,
+                    )
+                    if reparsed:
+                        item = reparsed[0]
+                        self.conn.execute(
+                            """
+                            UPDATE wellness_daily
+                            SET resting_hr = COALESCE(?, resting_hr),
+                                stress = COALESCE(?, stress),
+                                readiness = COALESCE(?, readiness),
+                                step_goal = COALESCE(?, step_goal),
+                                sleep_deep_secs = COALESCE(?, sleep_deep_secs),
+                                sleep_rem_secs = COALESCE(?, sleep_rem_secs),
+                                sleep_light_secs = COALESCE(?, sleep_light_secs),
+                                sleep_awake_secs = COALESCE(?, sleep_awake_secs),
+                                vo2_max = COALESCE(?, vo2_max),
+                                vo2_max_cycling = COALESCE(?, vo2_max_cycling)
+                            WHERE date = ?
+                            """,
+                            (
+                                item.get("resting_hr"),
+                                item.get("stress"),
+                                item.get("readiness"),
+                                item.get("step_goal"),
+                                item.get("sleep_deep_secs"),
+                                item.get("sleep_rem_secs"),
+                                item.get("sleep_light_secs"),
+                                item.get("sleep_awake_secs"),
+                                item.get("vo2_max"),
+                                item.get("vo2_max_cycling"),
+                                r["date"],
+                            ),
+                        )
+                self.conn.commit()
+            self.set_sync_state("garmin_health_reparse_v4", "true")
 
     def close(self) -> None:
         self.conn.close()
@@ -1200,6 +1310,11 @@ class Storage:
         activities_with_photos = self.conn.execute(
             "SELECT COUNT(*) FROM activities WHERE COALESCE(total_photo_count, 0) > 0"
         ).fetchone()[0]
+        wellness_row = self.conn.execute(
+            "SELECT COUNT(*) AS cnt, MAX(date) AS latest FROM wellness_daily"
+        ).fetchone()
+        wellness_days = int(wellness_row["cnt"] or 0) if wellness_row else 0
+        latest_wellness_date = wellness_row["latest"] if wellness_row else None
 
         db_bytes = self.db_path.stat().st_size if self.db_path.exists() else 0
         resolved_streams = self.streams_dir.resolve()
@@ -1237,6 +1352,8 @@ class Storage:
             "gear_count": gear_count,
             "photos_count": photos_count,
             "activities_with_photos": activities_with_photos,
+            "wellness_days": wellness_days,
+            "latest_wellness_date": latest_wellness_date,
             "top_sports": [(r["sport"], r["cnt"]) for r in sports],
             "db_bytes": db_bytes,
             "parquet_bytes": parquet_bytes,
@@ -2882,6 +2999,7 @@ class Storage:
             "latest_activity_date": latest_date,
             "latest_activity_name": latest_name,
             "goal": self.get_coach_goal(norm_sport),
+            "wellness": self.get_wellness_coach_summary(),
             "windows": {
                 "last_7d": {
                     "kpis": kpis_7d,
@@ -3354,4 +3472,415 @@ class Storage:
             "session_records": session_records,
             "volume_records": volume_records,
             "best_efforts": best_efforts,
+        }
+
+    # ------------------------------------------------------------------
+    # Daily Health / Recovery (Garmin Connect Personal API)
+    # ------------------------------------------------------------------
+
+    def upsert_wellness_day(self, record: dict[str, Any], *, commit: bool = True) -> bool:
+        """Insert or update a daily health/wellness record. Returns True if newly inserted."""
+        day = str(record["date"]).strip()
+        existed = (
+            self.conn.execute(
+                "SELECT 1 FROM wellness_daily WHERE date = ?", (day,)
+            ).fetchone()
+            is not None
+        )
+        now = _utc_now_iso()
+        self.conn.execute(
+            """
+            INSERT INTO wellness_daily (
+                date, source, resting_hr, hrv, hrv_sdnn,
+                sleep_secs, sleep_deep_secs, sleep_rem_secs, sleep_light_secs, sleep_awake_secs,
+                sleep_score, sleep_quality, readiness,
+                stress, fatigue, soreness, mood,
+                weight, steps, step_goal, ctl, atl, ramp_rate, sp_o2, respiration,
+                vo2_max, vo2_max_cycling,
+                raw_json, updated_at
+            ) VALUES (
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?,
+                ?, ?
+            )
+            ON CONFLICT(date) DO UPDATE SET
+                source = excluded.source,
+                resting_hr = COALESCE(excluded.resting_hr, wellness_daily.resting_hr),
+                hrv = COALESCE(excluded.hrv, wellness_daily.hrv),
+                hrv_sdnn = COALESCE(excluded.hrv_sdnn, wellness_daily.hrv_sdnn),
+                sleep_secs = COALESCE(excluded.sleep_secs, wellness_daily.sleep_secs),
+                sleep_deep_secs = COALESCE(excluded.sleep_deep_secs, wellness_daily.sleep_deep_secs),
+                sleep_rem_secs = COALESCE(excluded.sleep_rem_secs, wellness_daily.sleep_rem_secs),
+                sleep_light_secs = COALESCE(excluded.sleep_light_secs, wellness_daily.sleep_light_secs),
+                sleep_awake_secs = COALESCE(excluded.sleep_awake_secs, wellness_daily.sleep_awake_secs),
+                sleep_score = COALESCE(excluded.sleep_score, wellness_daily.sleep_score),
+                sleep_quality = COALESCE(excluded.sleep_quality, wellness_daily.sleep_quality),
+                readiness = COALESCE(excluded.readiness, wellness_daily.readiness),
+                stress = COALESCE(excluded.stress, wellness_daily.stress),
+                fatigue = COALESCE(excluded.fatigue, wellness_daily.fatigue),
+                soreness = COALESCE(excluded.soreness, wellness_daily.soreness),
+                mood = COALESCE(excluded.mood, wellness_daily.mood),
+                weight = COALESCE(excluded.weight, wellness_daily.weight),
+                steps = COALESCE(excluded.steps, wellness_daily.steps),
+                step_goal = COALESCE(excluded.step_goal, wellness_daily.step_goal),
+                ctl = COALESCE(excluded.ctl, wellness_daily.ctl),
+                atl = COALESCE(excluded.atl, wellness_daily.atl),
+                ramp_rate = COALESCE(excluded.ramp_rate, wellness_daily.ramp_rate),
+                sp_o2 = COALESCE(excluded.sp_o2, wellness_daily.sp_o2),
+                respiration = COALESCE(excluded.respiration, wellness_daily.respiration),
+                vo2_max = COALESCE(excluded.vo2_max, wellness_daily.vo2_max),
+                vo2_max_cycling = COALESCE(excluded.vo2_max_cycling, wellness_daily.vo2_max_cycling),
+                raw_json = COALESCE(excluded.raw_json, wellness_daily.raw_json),
+                updated_at = excluded.updated_at
+            """,
+            (
+                day,
+                str(record.get("source") or "garmin"),
+                record.get("resting_hr"),
+                record.get("hrv"),
+                record.get("hrv_sdnn"),
+                record.get("sleep_secs"),
+                record.get("sleep_deep_secs"),
+                record.get("sleep_rem_secs"),
+                record.get("sleep_light_secs"),
+                record.get("sleep_awake_secs"),
+                record.get("sleep_score"),
+                record.get("sleep_quality"),
+                record.get("readiness"),
+                record.get("stress"),
+                record.get("fatigue"),
+                record.get("soreness"),
+                record.get("mood"),
+                record.get("weight"),
+                record.get("steps"),
+                record.get("step_goal"),
+                record.get("ctl"),
+                record.get("atl"),
+                record.get("ramp_rate"),
+                record.get("sp_o2"),
+                record.get("respiration"),
+                record.get("vo2_max"),
+                record.get("vo2_max_cycling"),
+                record.get("raw_json"),
+                now,
+            ),
+        )
+        if commit:
+            self.conn.commit()
+        return not existed
+
+    def get_latest_wellness_date(self) -> str | None:
+        row = self.conn.execute("SELECT MAX(date) AS latest FROM wellness_daily").fetchone()
+        return str(row["latest"]) if row and row["latest"] else None
+
+    @staticmethod
+    def _rolling_avg(values: list[float | None], window: int = 7) -> list[float | None]:
+        out: list[float | None] = []
+        for idx in range(len(values)):
+            start = max(0, idx - window + 1)
+            chunk = [v for v in values[start : idx + 1] if v is not None]
+            if chunk:
+                out.append(round(sum(chunk) / len(chunk), 1))
+            else:
+                out.append(None)
+        return out
+
+    def get_wellness_analytics(self, days: int | None = 90) -> dict[str, Any]:
+        """Return KPIs (latest, 7d vs 30d avg & delta) and daily time-series for the Health tab."""
+        cov = self.conn.execute(
+            "SELECT COUNT(*) AS total_days, MIN(date) AS oldest_date, MAX(date) AS newest_date FROM wellness_daily"
+        ).fetchone()
+        total_days = int(cov["total_days"] or 0) if cov else 0
+        oldest_date = cov["oldest_date"] if cov else None
+        newest_date = cov["newest_date"] if cov else None
+
+        if total_days == 0:
+            return {
+                "coverage": {
+                    "total_days": 0,
+                    "oldest_date": None,
+                    "newest_date": None,
+                    "available_metrics": [],
+                },
+                "kpis": {},
+                "series": {
+                    "dates": [],
+                    "hrv": [],
+                    "hrv_7d": [],
+                    "resting_hr": [],
+                    "rhr_7d": [],
+                    "sleep_hours": [],
+                    "sleep_deep_hours": [],
+                    "sleep_rem_hours": [],
+                    "sleep_light_hours": [],
+                    "sleep_score": [],
+                    "readiness": [],
+                    "stress": [],
+                    "weight": [],
+                    "steps": [],
+                    "step_goal": [],
+                    "ctl": [],
+                    "atl": [],
+                    "tsb": [],
+                    "vo2_max": [],
+                    "vo2_max_cycling": [],
+                },
+            }
+
+        # Fetch all rows for KPIs (last 30 days relative to newest_date) and requested window for charts
+        all_rows = self.conn.execute(
+            """
+            SELECT
+                date, resting_hr, hrv, hrv_sdnn, sleep_secs,
+                sleep_deep_secs, sleep_rem_secs, sleep_light_secs, sleep_awake_secs,
+                sleep_score, sleep_quality,
+                readiness, stress, fatigue, soreness, mood, weight, steps, step_goal,
+                ctl, atl, ramp_rate, sp_o2, respiration, vo2_max, vo2_max_cycling
+            FROM wellness_daily
+            ORDER BY date ASC
+            """
+        ).fetchall()
+
+        from datetime import date as _date, timedelta as _timedelta
+
+        ref_day = _date.fromisoformat(str(newest_date))
+        cutoff_7d = (ref_day - _timedelta(days=6)).isoformat()
+        cutoff_30d = (ref_day - _timedelta(days=29)).isoformat()
+
+        if days is not None and days > 0:
+            window_start = (ref_day - _timedelta(days=days - 1)).isoformat()
+            window_rows = [r for r in all_rows if str(r["date"]) >= window_start]
+        else:
+            window_rows = all_rows
+
+        def _metric_kpi(
+            getter: Any,
+            *,
+            digits: int = 1,
+        ) -> dict[str, Any]:
+            latest_val: float | None = None
+            latest_date: str | None = None
+            vals_7d: list[float] = []
+            vals_30d: list[float] = []
+            for r in all_rows:
+                val = getter(r)
+                if val is None:
+                    continue
+                d = str(r["date"])
+                latest_val = val
+                latest_date = d
+                if d >= cutoff_7d:
+                    vals_7d.append(val)
+                if d >= cutoff_30d:
+                    vals_30d.append(val)
+            avg_7d = round(sum(vals_7d) / len(vals_7d), digits) if vals_7d else None
+            avg_30d = round(sum(vals_30d) / len(vals_30d), digits) if vals_30d else None
+            delta = (
+                round(avg_7d - avg_30d, digits)
+                if (avg_7d is not None and avg_30d is not None)
+                else None
+            )
+            return {
+                "latest": round(latest_val, digits) if latest_val is not None else None,
+                "latest_date": latest_date,
+                "avg_7d": avg_7d,
+                "avg_30d": avg_30d,
+                "delta_7d_vs_30d": delta,
+            }
+
+        def _sleep_hours(r: sqlite3.Row) -> float | None:
+            return round(float(r["sleep_secs"]) / 3600.0, 2) if r["sleep_secs"] is not None else None
+
+        def _tsb(r: sqlite3.Row) -> float | None:
+            if r["ctl"] is not None and r["atl"] is not None:
+                return float(r["ctl"]) - float(r["atl"])
+            return None
+
+        kpis = {
+            "hrv": _metric_kpi(lambda r: float(r["hrv"]) if r["hrv"] is not None else None, digits=1),
+            "resting_hr": _metric_kpi(
+                lambda r: float(r["resting_hr"]) if r["resting_hr"] is not None else None, digits=1
+            ),
+            "sleep_hours": _metric_kpi(_sleep_hours, digits=2),
+            "sleep_score": _metric_kpi(
+                lambda r: float(r["sleep_score"]) if r["sleep_score"] is not None else None, digits=0
+            ),
+            "readiness": _metric_kpi(
+                lambda r: float(r["readiness"]) if r["readiness"] is not None else None, digits=0
+            ),
+            "stress": _metric_kpi(
+                lambda r: float(r["stress"]) if r["stress"] is not None else None, digits=0
+            ),
+            "weight": _metric_kpi(
+                lambda r: float(r["weight"]) if r["weight"] is not None else None, digits=1
+            ),
+            "steps": _metric_kpi(
+                lambda r: float(r["steps"]) if r["steps"] is not None else None, digits=0
+            ),
+            "ctl": _metric_kpi(
+                lambda r: float(r["ctl"]) if r["ctl"] is not None else None, digits=1
+            ),
+            "atl": _metric_kpi(
+                lambda r: float(r["atl"]) if r["atl"] is not None else None, digits=1
+            ),
+            "tsb": _metric_kpi(_tsb, digits=1),
+            "vo2_max": _metric_kpi(
+                lambda r: float(r["vo2_max"]) if r["vo2_max"] is not None else None, digits=1
+            ),
+            "vo2_max_cycling": _metric_kpi(
+                lambda r: float(r["vo2_max_cycling"]) if r["vo2_max_cycling"] is not None else None, digits=1
+            ),
+        }
+
+        dates: list[str] = []
+        hrv_s: list[float | None] = []
+        rhr_s: list[float | None] = []
+        sleep_h_s: list[float | None] = []
+        sleep_deep_s: list[float | None] = []
+        sleep_rem_s: list[float | None] = []
+        sleep_light_s: list[float | None] = []
+        sleep_sc_s: list[float | None] = []
+        readiness_s: list[float | None] = []
+        stress_s: list[int | None] = []
+        weight_s: list[float | None] = []
+        steps_s: list[int | None] = []
+        step_goal_s: list[int | None] = []
+        ctl_s: list[float | None] = []
+        atl_s: list[float | None] = []
+        tsb_s: list[float | None] = []
+        vo2_s: list[float | None] = []
+        vo2_cyc_s: list[float | None] = []
+
+        for r in window_rows:
+            dates.append(str(r["date"]))
+            hrv_s.append(round(float(r["hrv"]), 1) if r["hrv"] is not None else None)
+            rhr_s.append(round(float(r["resting_hr"]), 1) if r["resting_hr"] is not None else None)
+            sleep_h_s.append(
+                round(float(r["sleep_secs"]) / 3600.0, 2) if r["sleep_secs"] is not None else None
+            )
+            sleep_deep_s.append(
+                round(float(r["sleep_deep_secs"]) / 3600.0, 2) if r["sleep_deep_secs"] is not None else None
+            )
+            sleep_rem_s.append(
+                round(float(r["sleep_rem_secs"]) / 3600.0, 2) if r["sleep_rem_secs"] is not None else None
+            )
+            sleep_light_s.append(
+                round(float(r["sleep_light_secs"]) / 3600.0, 2) if r["sleep_light_secs"] is not None else None
+            )
+            sleep_sc_s.append(
+                round(float(r["sleep_score"]), 0) if r["sleep_score"] is not None else None
+            )
+            readiness_s.append(
+                round(float(r["readiness"]), 0) if r["readiness"] is not None else None
+            )
+            stress_s.append(int(r["stress"]) if r["stress"] is not None else None)
+            weight_s.append(round(float(r["weight"]), 1) if r["weight"] is not None else None)
+            steps_s.append(int(r["steps"]) if r["steps"] is not None else None)
+            step_goal_s.append(int(r["step_goal"]) if r["step_goal"] is not None else None)
+            ctl_v = round(float(r["ctl"]), 1) if r["ctl"] is not None else None
+            atl_v = round(float(r["atl"]), 1) if r["atl"] is not None else None
+            ctl_s.append(ctl_v)
+            atl_s.append(atl_v)
+            tsb_s.append(round(ctl_v - atl_v, 1) if (ctl_v is not None and atl_v is not None) else None)
+            vo2_s.append(round(float(r["vo2_max"]), 1) if r["vo2_max"] is not None else None)
+            vo2_cyc_s.append(round(float(r["vo2_max_cycling"]), 1) if r["vo2_max_cycling"] is not None else None)
+
+        available_metrics = [
+            name
+            for name, arr in (
+                ("hrv", hrv_s),
+                ("resting_hr", rhr_s),
+                ("sleep_hours", sleep_h_s),
+                ("sleep_score", sleep_sc_s),
+                ("readiness", readiness_s),
+                ("stress", stress_s),
+                ("weight", weight_s),
+                ("steps", steps_s),
+                ("ctl", ctl_s),
+                ("vo2_max", vo2_s),
+                ("vo2_max_cycling", vo2_cyc_s),
+            )
+            if any(v is not None for v in arr)
+        ]
+
+        return {
+            "coverage": {
+                "total_days": total_days,
+                "oldest_date": oldest_date,
+                "newest_date": newest_date,
+                "available_metrics": available_metrics,
+            },
+            "kpis": kpis,
+            "series": {
+                "dates": dates,
+                "hrv": hrv_s,
+                "hrv_7d": self._rolling_avg(hrv_s, 7),
+                "resting_hr": rhr_s,
+                "rhr_7d": self._rolling_avg(rhr_s, 7),
+                "sleep_hours": sleep_h_s,
+                "sleep_deep_hours": sleep_deep_s,
+                "sleep_rem_hours": sleep_rem_s,
+                "sleep_light_hours": sleep_light_s,
+                "sleep_score": sleep_sc_s,
+                "readiness": readiness_s,
+                "stress": stress_s,
+                "weight": weight_s,
+                "steps": steps_s,
+                "step_goal": step_goal_s,
+                "ctl": ctl_s,
+                "atl": atl_s,
+                "tsb": tsb_s,
+                "vo2_max": vo2_s,
+                "vo2_max_cycling": vo2_cyc_s,
+            },
+        }
+
+    def get_wellness_coach_summary(self) -> dict[str, Any] | None:
+        """Compact 7d vs 30d health/recovery summary for AI Coach Insights, or None if empty."""
+        data = self.get_wellness_analytics(days=14)
+        cov = data["coverage"]
+        if cov["total_days"] == 0 or not cov["available_metrics"]:
+            return None
+
+        kpis = data["kpis"]
+        summary_metrics: dict[str, Any] = {}
+        for key in ("hrv", "resting_hr", "sleep_hours", "sleep_score", "readiness", "stress", "weight", "steps", "vo2_max", "vo2_max_cycling"):
+            entry = kpis.get(key) or {}
+            if entry.get("latest") is not None or entry.get("avg_7d") is not None:
+                summary_metrics[key] = {
+                    "latest": entry.get("latest"),
+                    "avg_7d": entry.get("avg_7d"),
+                    "avg_30d": entry.get("avg_30d"),
+                    "delta_7d_vs_30d": entry.get("delta_7d_vs_30d"),
+                }
+
+        series = data["series"]
+        recent_days: list[dict[str, Any]] = []
+        n = len(series["dates"])
+        for idx in range(max(0, n - 7), n):
+            day_item: dict[str, Any] = {"date": series["dates"][idx]}
+            if series["hrv"][idx] is not None:
+                day_item["hrv_ms"] = series["hrv"][idx]
+            if series["resting_hr"][idx] is not None:
+                day_item["resting_hr_bpm"] = series["resting_hr"][idx]
+            if series["sleep_hours"][idx] is not None:
+                day_item["sleep_hours"] = series["sleep_hours"][idx]
+            if series["sleep_score"][idx] is not None:
+                day_item["sleep_score"] = series["sleep_score"][idx]
+            if series["readiness"][idx] is not None:
+                day_item["readiness"] = series["readiness"][idx]
+            if series["tsb"][idx] is not None:
+                day_item["form_tsb"] = series["tsb"][idx]
+            if len(day_item) > 1:
+                recent_days.append(day_item)
+
+        return {
+            "latest_date": cov["newest_date"],
+            "total_days_archived": cov["total_days"],
+            "metrics_7d_vs_30d": summary_metrics,
+            "recent_7_days": recent_days,
         }

@@ -725,6 +725,8 @@ def build_prompt_payload(context: dict[str, Any], goal: str | None) -> dict[str,
     }
     if w365.get("sport_breakdown"):
         payload["last_365_days"]["sport_breakdown"] = w365["sport_breakdown"]
+    if context.get("wellness"):
+        payload["wellness_recovery"] = context["wellness"]
     return payload
 
 
@@ -738,7 +740,9 @@ def _build_system_prompt(language: str) -> str:
         "Be specific, grounded in the provided numbers (volume, frequency, pace/speed, heart rate "
         "efficiency, elevation, power if present, race efforts, workout notes, and when available "
         "lap structure for intervals/progressions plus pacing_and_drift for negative/positive splits "
-        "and cardiac drift). Do not invent "
+        "and cardiac drift). If wellness_recovery data (HRV, resting HR, sleep, readiness/Body Battery, "
+        "CTL/ATL/TSB) is included in the payload, integrate recovery trends into your load and readiness "
+        "assessment; if absent, do not mention or invent wellness numbers. Do not invent "
         "numbers that are not in the data. If a window has zero or very few sessions, acknowledge it "
         "honestly and tailor your advice accordingly.\n"
         "Return ONLY a single valid JSON object (no markdown fences, no commentary outside JSON) "

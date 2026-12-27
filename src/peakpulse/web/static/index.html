@@ -79,7 +79,13 @@
           </svg>
           <span>Records</span>
         </button>
-        <button class="nav-item" id="nav-insights" data-view="insights">
+        <button class="nav-item hidden" id="nav-health" data-view="health">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+          </svg>
+          <span>Health</span>
+        </button>
+        <button class="nav-item hidden" id="nav-insights" data-view="insights">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8L12 2z" />
           </svg>
@@ -137,6 +143,15 @@
           <div id="insights-topbar-controls" class="month-nav" style="display:none;">
             <select id="insights-sport" aria-label="Filter insights by sport">
               <option value="All">All Sports</option>
+            </select>
+          </div>
+          <div id="health-topbar-controls" class="month-nav" style="display:none;">
+            <select id="health-range" aria-label="Health date range">
+              <option value="30" selected>Last 30 days</option>
+              <option value="90">Last 90 days</option>
+              <option value="180">Last 180 days</option>
+              <option value="365">Last 365 days</option>
+              <option value="0">All Time</option>
             </select>
           </div>
           <select id="filter-year" aria-label="Filter by year" style="display:none;">
@@ -530,6 +545,7 @@
               <button id="btn-sync-delta" class="btn btn-primary">Start Delta Sync</button>
               <button id="btn-sync-batch" class="btn btn-secondary">Sync Next 25</button>
               <button id="btn-sync-summary" class="btn btn-secondary">Summaries Only</button>
+              <button id="btn-sync-health" class="btn btn-secondary hidden">Sync Health Only</button>
               <button id="btn-sync-stop" class="btn btn-danger hidden">Stop Sync</button>
             </div>
           </div>
@@ -624,6 +640,10 @@
               <div class="kv-row">
                 <span>Per-Second Telemetry Points</span>
                 <strong id="archive-points">0</strong>
+              </div>
+              <div class="kv-row" id="archive-wellness-row">
+                <span>Health Days Archived</span>
+                <strong id="archive-wellness-days">0</strong>
               </div>
               <div class="kv-row">
                 <span>Saved Laps / Gear</span>
@@ -917,16 +937,97 @@
         </div>
       </div>
 
+      <!-- VIEW: HEALTH (Garmin Connect Personal API) -->
+      <section id="view-health" class="view">
+        <div id="health-empty-state" class="card health-empty-card hidden">
+          <h2>No Health Data Synced Yet</h2>
+          <p class="muted">
+            Garmin Connect Personal API is configured. Run a Health sync to import your daily HRV,
+            resting heart rate, sleep, Body Battery, stress, and daily steps.
+          </p>
+          <button type="button" id="btn-health-empty-sync" class="btn btn-primary">Sync Health Now</button>
+        </div>
+
+        <div id="health-content">
+          <div class="kpi-grid">
+            <div class="card kpi-card">
+              <span class="kpi-label">VO2 Max</span>
+              <strong class="kpi-value accent-orange" id="h-kpi-vo2">—</strong>
+              <span class="kpi-meta" id="h-kpi-vo2-meta">Latest Garmin estimate</span>
+            </div>
+            <div class="card kpi-card">
+              <span class="kpi-label">HRV (RMSSD)</span>
+              <strong class="kpi-value accent-cyan" id="h-kpi-hrv">—</strong>
+              <span class="kpi-meta" id="h-kpi-hrv-meta">7d avg vs 30d</span>
+            </div>
+            <div class="card kpi-card">
+              <span class="kpi-label">Resting HR</span>
+              <strong class="kpi-value" id="h-kpi-rhr">—</strong>
+              <span class="kpi-meta" id="h-kpi-rhr-meta">7d avg vs 30d</span>
+            </div>
+            <div class="card kpi-card">
+              <span class="kpi-label">Sleep</span>
+              <strong class="kpi-value" id="h-kpi-sleep">—</strong>
+              <span class="kpi-meta" id="h-kpi-sleep-meta">7d avg duration &amp; score</span>
+            </div>
+            <div class="card kpi-card">
+              <span class="kpi-label" id="h-kpi-fourth-label">Body Battery</span>
+              <strong class="kpi-value" id="h-kpi-fourth">—</strong>
+              <span class="kpi-meta" id="h-kpi-fourth-meta">7d avg peak vs 30d</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Recovery Trends (HRV &amp; Resting HR)</h2>
+              <span class="card-hint" id="health-coverage-hint">—</span>
+            </div>
+            <div id="chart-health-recovery" class="chart-box"></div>
+          </div>
+
+          <div class="chart-grid-2">
+            <div class="card">
+              <div class="card-header">
+                <h2>Sleep Stages &amp; Score</h2>
+                <span class="card-hint">Deep, REM, Light (h) &amp; Sleep Score</span>
+              </div>
+              <div id="chart-health-sleep" class="chart-box"></div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <h2>Body Battery &amp; Stress</h2>
+                <span class="card-hint">Body Battery Peak &amp; Avg Stress (0–100)</span>
+              </div>
+              <div id="chart-health-stress" class="chart-box"></div>
+            </div>
+          </div>
+
+          <div class="chart-grid-2">
+            <div class="card" id="health-vo2-card">
+              <div class="card-header">
+                <h2>VO2 Max Trend</h2>
+                <span class="card-hint">ml/kg/min (Garmin MaxMET)</span>
+              </div>
+              <div id="chart-health-vo2" class="chart-box"></div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <h2>Daily Steps &amp; Goal</h2>
+                <span class="card-hint">Steps vs Garmin Daily Target</span>
+              </div>
+              <div id="chart-health-steps" class="chart-box"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- VIEW 9: SETTINGS -->
       <section id="view-settings" class="view">
         <div class="settings-stack">
           <div class="card settings-card">
             <div class="card-header">
               <h2>Integrations &amp; API Keys</h2>
-              <div class="int-header-badges">
-                <span id="int-storage-badge" class="badge badge-idle">Checking...</span>
-                <span id="int-saved-pill" class="settings-saved-pill hidden">Saved</span>
-              </div>
+              <span id="int-saved-pill" class="settings-saved-pill hidden">Saved</span>
             </div>
 
             <!-- Strava API (compact collapsible row) -->
@@ -984,6 +1085,53 @@
                   </button>
                 </div>
                 <div id="int-strava-msg" class="int-msg hidden"></div>
+              </div>
+            </div>
+
+            <!-- Garmin Connect Personal API (Health) -->
+            <div class="integrations-section">
+              <div class="int-collapse-head">
+                <div class="int-collapse-summary">
+                  <span class="setting-title">Garmin Connect Health API</span>
+                  <span id="int-garmin-status" class="badge badge-idle">Optional · Not set</span>
+                </div>
+                <button type="button" id="btn-toggle-garmin-panel" class="effort-expand-btn" aria-expanded="false">
+                  Edit &#9662;
+                </button>
+              </div>
+
+              <div id="int-garmin-body" class="int-collapse-body hidden">
+                <div class="setting-desc">
+                  Syncs daily <strong>HRV, sleep, resting HR, Body Battery, stress &amp; steps</strong> directly via the
+                  official free Garmin Connect Personal API (<em>Garmin Connect Web → Settings → Personal API Key</em>).
+                  Activities remain 100% on Strava. Configuring this automatically enables the <strong>Health</strong> tab.
+                </div>
+
+                <div class="integrations-grid">
+                  <label class="int-field" style="grid-column: 1 / -1;">
+                    <span>Personal API Key <span id="int-garmin-key-hint" class="muted"></span></span>
+                    <input
+                      type="password"
+                      id="int-garmin-api-key"
+                      class="search-input int-input"
+                      autocomplete="new-password"
+                      placeholder="Paste Garmin Connect Personal API Key"
+                    />
+                  </label>
+                </div>
+
+                <div class="int-actions-row">
+                  <button type="button" id="btn-int-save-garmin" class="btn btn-primary btn-sm">
+                    Save API Key
+                  </button>
+                  <button type="button" id="btn-int-test-garmin" class="btn btn-secondary btn-sm">
+                    Test Connection
+                  </button>
+                  <button type="button" id="btn-clear-garmin" class="btn btn-secondary btn-sm hidden">
+                    Clear
+                  </button>
+                </div>
+                <div id="int-garmin-msg" class="int-msg hidden"></div>
               </div>
             </div>
 
@@ -1250,21 +1398,6 @@
 
             <div class="setting-row">
               <div class="setting-info">
-                <div class="setting-title">AI coach Insights</div>
-                <div class="setting-desc">
-                  Show or hide the Insights tab in the left navigation sidebar.
-                </div>
-              </div>
-              <div class="setting-control">
-                <label class="toggle-switch" aria-label="Enable AI coach Insights">
-                  <input type="checkbox" id="set-insights-enabled" checked />
-                  <span class="toggle-track"></span>
-                </label>
-              </div>
-            </div>
-
-            <div class="setting-row">
-              <div class="setting-info">
                 <div class="setting-title">Check for updates</div>
                 <div class="setting-desc">
                   Check GitHub Releases at startup and highlight the footer button when a new version is available.
@@ -1283,6 +1416,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=25"></script>
+  <script src="/static/app.js?v=100"></script>
 </body>
 </html>

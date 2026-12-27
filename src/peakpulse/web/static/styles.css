@@ -2070,8 +2070,10 @@ select:focus, .search-input:focus {
 }
 
 .int-collapse-summary {
+  flex: 1;
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
   min-width: 0;
@@ -2529,4 +2531,35 @@ select:focus, .search-input:focus {
     border-right: none;
     border-bottom: 1px solid var(--border);
   }
+}
+
+/* ---------- Health Tab (Garmin Connect Personal API) ---------- */
+#health-content {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.health-empty-card {
+  text-align: center;
+  padding: 40px 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.health-empty-card p {
+  max-width: 520px;
+  margin: 0;
+}
+
+.health-delta-good {
+  color: var(--ok, #16a34a);
+  font-weight: 600;
+}
+
+.health-delta-warn {
+  color: var(--accent-orange, #fc4c02);
+  font-weight: 600;
 }

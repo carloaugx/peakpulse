@@ -9,10 +9,12 @@ from typing import Any
 
 from rich.console import Console
 
+from peakpulse.auth import load_tokens
 from peakpulse.client import StravaClient
 from peakpulse.config import Settings
+from peakpulse.garmin_client import GarminPersonalClient
 from peakpulse.storage import Storage
-from peakpulse.sync import run_sync
+from peakpulse.sync import SyncReport, run_sync, run_wellness_sync
 
 
 def _now_iso() -> str:
@@ -92,20 +94,33 @@ class SyncManager:
         include_details: bool = True,
         include_streams: bool = True,
         include_photos: bool = False,
+        include_wellness: bool = True,
+        wellness_only: bool = False,
         limit: int | None = None,
         wait_on_short_limit: bool = True,
     ) -> tuple[bool, str]:
+        strava_ready = bool(load_tokens(self.settings.tokens_path))
+        garmin_ready = self.settings.has_garmin_credentials
+
+        if wellness_only:
+            if not garmin_ready:
+                return False, "Garmin Connect Personal API Key is not configured in Settings → Integrations."
+        else:
+            if not strava_ready and not (include_wellness and garmin_ready):
+                return False, "Connect Strava or configure Garmin Connect in Settings → Integrations first."
+
         with self._lock:
             if self._state["running"]:
                 return False, "A sync job is already running."
             self._stop_event.clear()
+            start_label = "Starting Health sync (Garmin Connect)..." if wellness_only else "Starting sync..."
             self._state.update(
                 {
                     "running": True,
                     "phase": "starting",
                     "current": 0,
                     "total": 0,
-                    "message": "Starting Strava sync...",
+                    "message": start_label,
                     "waiting_seconds": 0,
                     "wait_until_epoch": None,
                     "last_error": None,
@@ -117,8 +132,9 @@ class SyncManager:
                     "timestamp": _now_iso(),
                     "level": "info",
                     "text": (
-                        f"Started sync (full={full}, details={include_details}, "
-                        f"streams={include_streams}, photos={include_photos}, limit={limit or 'all'})"
+                        f"Started sync (wellness_only={wellness_only}, full={full}, "
+                        f"details={include_details}, streams={include_streams}, "
+                        f"photos={include_photos}, wellness={include_wellness}, limit={limit or 'all'})"
                     ),
                 }
             )
@@ -127,24 +143,53 @@ class SyncManager:
             console = Console(quiet=True)
             try:
                 self.settings.ensure_dirs()
-                with Storage(self.settings.db_path, self.settings.streams_dir) as storage, StravaClient(
-                    self.settings
-                ) as client:
-                    report = run_sync(
-                        client=client,
-                        storage=storage,
-                        console=console,
-                        full=full,
-                        lookback_days=lookback_days,
-                        include_details=include_details,
-                        include_streams=include_streams,
-                        include_photos=include_photos,
-                        limit=limit,
-                        wait_on_short_limit=wait_on_short_limit,
-                        stop_event=self._stop_event,
-                        on_progress=self._update_progress,
-                        on_log=self._append_log,
+                report = SyncReport()
+                with Storage(self.settings.db_path, self.settings.streams_dir) as storage:
+                    if not wellness_only and strava_ready:
+                        with StravaClient(self.settings) as client:
+                            report = run_sync(
+                                client=client,
+                                storage=storage,
+                                console=console,
+                                full=full,
+                                lookback_days=lookback_days,
+                                include_details=include_details,
+                                include_streams=include_streams,
+                                include_photos=include_photos,
+                                limit=limit,
+                                wait_on_short_limit=wait_on_short_limit,
+                                stop_event=self._stop_event,
+                                on_progress=self._update_progress,
+                                on_log=self._append_log,
+                            )
+
+                    should_run_wellness = (
+                        (wellness_only or include_wellness)
+                        and garmin_ready
+                        and not report.cancelled
                     )
+                    if should_run_wellness:
+                        try:
+                            with GarminPersonalClient(self.settings) as garmin_client:
+                                w_ins, w_upd, w_cancelled = run_wellness_sync(
+                                    client=garmin_client,
+                                    storage=storage,
+                                    console=console,
+                                    full=full,
+                                    lookback_days=max(lookback_days, 14),
+                                    stop_event=self._stop_event,
+                                    on_progress=self._update_progress,
+                                    on_log=self._append_log,
+                                )
+                                report.wellness_days_inserted = w_ins
+                                report.wellness_days_updated = w_upd
+                                if w_cancelled:
+                                    report.cancelled = True
+                        except Exception as w_exc:
+                            if wellness_only or not strava_ready:
+                                raise
+                            self._append_log("warning", f"Health sync (Garmin) error: {w_exc}")
+
                 with self._lock:
                     self._state["last_report"] = asdict(report)
                     if report.cancelled:
@@ -181,16 +226,31 @@ class SyncManager:
                         )
                     else:
                         self._state["phase"] = "completed"
-                        photo_suffix = (
-                            f", {report.photos_downloaded} photos"
-                            if report.photos_downloaded > 0
-                            else ""
-                        )
-                        self._state["message"] = (
-                            f"Sync completed: +{report.summaries_inserted} new, "
-                            f"{report.details_synced} details, {report.streams_synced} streams"
-                            f"{photo_suffix}."
-                        )
+                        if wellness_only or not strava_ready:
+                            self._state["message"] = (
+                                f"Health sync completed: +{report.wellness_days_inserted} new days, "
+                                f"{report.wellness_days_updated} updated."
+                            )
+                        else:
+                            photo_suffix = (
+                                f", {report.photos_downloaded} photos"
+                                if report.photos_downloaded > 0
+                                else ""
+                            )
+                            wellness_suffix = (
+                                f", +{report.wellness_days_inserted} health days"
+                                if report.wellness_days_inserted > 0
+                                else (
+                                    f", {report.wellness_days_updated} health days updated"
+                                    if report.wellness_days_updated > 0
+                                    else ""
+                                )
+                            )
+                            self._state["message"] = (
+                                f"Sync completed: +{report.summaries_inserted} new, "
+                                f"{report.details_synced} details, {report.streams_synced} streams"
+                                f"{photo_suffix}{wellness_suffix}."
+                            )
                         self._logs.append(
                             {
                                 "timestamp": _now_iso(),

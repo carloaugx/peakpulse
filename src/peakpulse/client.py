@@ -9,6 +9,7 @@ from typing import Any, Iterator
 
 import httpx
 
+from peakpulse import __version__ as APP_VERSION
 from peakpulse.auth import TokenData, ensure_valid_tokens
 from peakpulse.config import Settings
 
@@ -110,7 +111,7 @@ class StravaClient:
         self._tokens: TokenData | None = None
         self._http = httpx.Client(base_url=STRAVA_API_BASE, timeout=30.0)
         self._cdn_http = httpx.Client(
-            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) PeakPulse/0.7"},
+            headers={"User-Agent": f"Mozilla/5.0 (X11; Linux x86_64) PeakPulse/{APP_VERSION}"},
             timeout=30.0,
             follow_redirects=True,
         )

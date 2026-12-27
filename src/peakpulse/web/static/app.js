@@ -35,7 +35,7 @@ const state = {
   mapColorBy: "glow",
   placeResolveRunId: 0,
   tableCityResolveRunId: 0,
-  reqSeq: { overview: 0, monthly: 0, places: 0, activities: 0, photos: 0, records: 0, insights: 0 },
+  reqSeq: { overview: 0, monthly: 0, places: 0, activities: 0, photos: 0, records: 0, health: 0, insights: 0 },
   photosData: null,
   photosItems: [],
   photosSearch: "",
@@ -65,7 +65,8 @@ const state = {
     color_scheme: "auto",
     unit_system: "metric",
     photos_enabled: false,
-    insights_enabled: true,
+    garmin_configured: false,
+    ai_configured: false,
     update_check_enabled: true,
     default_sport: "All",
     coach_language: "it",
@@ -73,6 +74,8 @@ const state = {
     ai_local_timeout_sec: 600,
     system_theme: null,
   },
+  healthDays: 30,
+  healthData: null,
   settingsSavedTimer: null,
   updateInfo: null,
 };
@@ -286,6 +289,7 @@ function applyTheme(scheme) {
   if (state.overviewData) renderOverviewCharts(state.overviewData);
   if (state.monthlyData) renderMonthlyCharts(state.monthlyData);
   if (state.detailStreams) renderTelemetryChart(state.detailStreams, state.detailRecord);
+  if (state.healthData && state.view === "health") renderHealthCharts(state.healthData);
 }
 
 function updateStaticUnitLabels() {
@@ -306,8 +310,19 @@ function applyPhotosVisibility() {
   }
 }
 
+function applyHealthVisibility() {
+  const enabled = state.settings.garmin_configured === true;
+  const navBtn = document.getElementById("nav-health");
+  if (navBtn) navBtn.classList.toggle("hidden", !enabled);
+  const syncHealthBtn = document.getElementById("btn-sync-health");
+  if (syncHealthBtn) syncHealthBtn.classList.toggle("hidden", !enabled);
+  if (!enabled && state.view === "health") {
+    switchView("monthly");
+  }
+}
+
 function applyInsightsVisibility() {
-  const enabled = state.settings.insights_enabled !== false;
+  const enabled = state.settings.ai_configured === true;
   const navBtn = document.getElementById("nav-insights");
   if (navBtn) navBtn.classList.toggle("hidden", !enabled);
   if (!enabled && state.view === "insights") {
@@ -372,8 +387,6 @@ function renderSettingsControls() {
   if (autoChk) autoChk.checked = Boolean(s.auto_sync_on_startup);
   const phChk = document.getElementById("set-photos-enabled");
   if (phChk) phChk.checked = s.photos_enabled === true;
-  const insChk = document.getElementById("set-insights-enabled");
-  if (insChk) insChk.checked = s.insights_enabled !== false;
   const updChk = document.getElementById("set-update-check-enabled");
   if (updChk) updChk.checked = s.update_check_enabled !== false;
   const sportSel = document.getElementById("set-default-sport");
@@ -414,8 +427,11 @@ function applyLoadedSettings(payload, { applySport = false } = {}) {
   if (typeof payload.photos_enabled === "boolean") {
     state.settings.photos_enabled = payload.photos_enabled;
   }
-  if (typeof payload.insights_enabled === "boolean") {
-    state.settings.insights_enabled = payload.insights_enabled;
+  if (typeof payload.garmin_configured === "boolean") {
+    state.settings.garmin_configured = payload.garmin_configured;
+  }
+  if (typeof payload.ai_configured === "boolean") {
+    state.settings.ai_configured = payload.ai_configured;
   }
   if (typeof payload.update_check_enabled === "boolean") {
     state.settings.update_check_enabled = payload.update_check_enabled;
@@ -448,6 +464,7 @@ function applyLoadedSettings(payload, { applySport = false } = {}) {
   updateStaticUnitLabels();
   applyTheme(state.settings.color_scheme);
   applyPhotosVisibility();
+  applyHealthVisibility();
   applyInsightsVisibility();
   renderSettingsControls();
 }
@@ -463,11 +480,12 @@ async function loadSettingsView() {
 
 let integrationsSavedTimer = null;
 let oauthPollTimer = null;
-const intPanelState = { stravaOpen: null, aiOpen: null, localAiOpen: null };
+const intPanelState = { stravaOpen: null, garminOpen: null, aiOpen: null, localAiOpen: null };
 
 function setIntegrationPanelOpen(panel, open) {
   const map = {
     strava: { body: "int-strava-body", btn: "btn-toggle-strava-panel", key: "stravaOpen" },
+    garmin: { body: "int-garmin-body", btn: "btn-toggle-garmin-panel", key: "garminOpen" },
     ai: { body: "int-ai-body", btn: "btn-toggle-ai-panel", key: "aiOpen" },
     localAi: { body: "int-local-ai-body", btn: "btn-toggle-local-ai-panel", key: "localAiOpen" },
   };
@@ -481,6 +499,18 @@ function setIntegrationPanelOpen(panel, open) {
     btnEl.setAttribute("aria-expanded", open ? "true" : "false");
     btnEl.innerHTML = open ? "Close &#9652;" : "Edit &#9662;";
   }
+}
+
+function setGarminIntegrationMessage(text, tone = "info") {
+  const el = document.getElementById("int-garmin-msg");
+  if (!el) return;
+  if (!text) {
+    el.textContent = "";
+    el.className = "int-msg hidden";
+    return;
+  }
+  el.textContent = text;
+  el.className = `int-msg ${tone === "err" ? "int-msg-err" : tone === "ok" ? "int-msg-ok" : ""}`.trim();
 }
 
 function setLocalAiIntegrationMessage(text, tone = "info") {
@@ -517,16 +547,6 @@ function setStravaIntegrationMessage(text, tone = "info") {
 
 function renderIntegrations(data) {
   if (!data) return;
-  const badge = document.getElementById("int-storage-badge");
-  if (badge) {
-    if (data.storage_mode === "keyring_encrypted") {
-      badge.textContent = "Encrypted (OS Keyring)";
-      badge.className = "badge badge-ok";
-    } else {
-      badge.textContent = "Local 0600";
-      badge.className = "badge badge-cyan";
-    }
-  }
 
   const st = data.strava || {};
   const statusEl = document.getElementById("int-strava-status");
@@ -535,8 +555,7 @@ function renderIntegrations(data) {
       statusEl.textContent = "Waiting for browser authorization...";
       statusEl.className = "badge badge-cyan";
     } else if (st.authenticated) {
-      const who = st.athlete_name || (st.athlete_id ? `Athlete #${st.athlete_id}` : "Connected");
-      statusEl.textContent = `Connected · ${who}`;
+      statusEl.textContent = "Connected";
       statusEl.className = "badge badge-ok";
     } else if (st.has_credentials) {
       statusEl.textContent = "Credentials saved · Not authorized";
@@ -613,8 +632,51 @@ function renderIntegrations(data) {
     oauthPollTimer = null;
   }
 
+  // Garmin Connect Personal API (Health)
+  const garmin = data.garmin || {};
+  state.settings.garmin_configured = Boolean(garmin.configured);
+  const garminStatusEl = document.getElementById("int-garmin-status");
+  if (garminStatusEl) {
+    if (garmin.configured) {
+      garminStatusEl.textContent = "Connected";
+      garminStatusEl.className = "badge badge-ok";
+    } else {
+      garminStatusEl.textContent = "Optional · Not set";
+      garminStatusEl.className = "badge badge-idle";
+    }
+  }
+  if (intPanelState.garminOpen === null) {
+    setIntegrationPanelOpen("garmin", false);
+  }
+  const garminKeyHint = document.getElementById("int-garmin-key-hint");
+  const garminKeyInp = document.getElementById("int-garmin-api-key");
+  const garminKeyInfo = garmin.api_key || {};
+  if (garminKeyHint) {
+    garminKeyHint.textContent = garminKeyInfo.configured
+      ? `(saved ${garminKeyInfo.hint || "••••"})`
+      : "";
+  }
+  if (garminKeyInp) {
+    garminKeyInp.placeholder = garminKeyInfo.configured
+      ? "Leave blank to keep saved key"
+      : "Paste Garmin Connect Personal API Key";
+  }
+  const clearGarminBtn = document.getElementById("btn-clear-garmin");
+  if (clearGarminBtn) {
+    clearGarminBtn.classList.toggle("hidden", !garmin.configured || garminKeyInfo.source === "env");
+  }
+
   // AI providers
   const ai = data.ai || {};
+  state.settings.ai_configured = Boolean(
+    ai.configured ||
+    (ai.gemini && ai.gemini.configured) ||
+    (ai.openai && ai.openai.configured) ||
+    (ai.anthropic && ai.anthropic.configured) ||
+    (ai.local && ai.local.configured)
+  );
+  applyHealthVisibility();
+  applyInsightsVisibility();
   const activeAiNames = [];
   if (ai.gemini && ai.gemini.configured) activeAiNames.push("Gemini");
   if (ai.openai && ai.openai.configured) activeAiNames.push("OpenAI");
@@ -623,7 +685,7 @@ function renderIntegrations(data) {
   const aiSummaryEl = document.getElementById("int-ai-summary");
   if (aiSummaryEl) {
     if (activeAiNames.length > 0) {
-      aiSummaryEl.textContent = `Configured · ${activeAiNames.join(", ")}`;
+      aiSummaryEl.textContent = `Connected · ${activeAiNames.join(", ")}`;
       aiSummaryEl.className = "badge badge-ok";
     } else {
       aiSummaryEl.textContent = "Optional · Not set";
@@ -644,7 +706,7 @@ function renderIntegrations(data) {
     const clr = document.getElementById(clearId);
     if (bEl) {
       if (info.configured) {
-        bEl.textContent = `Configured ${info.hint || ""}`.trim();
+        bEl.textContent = `Connected ${info.hint || ""}`.trim();
         bEl.className = "badge badge-ok";
       } else {
         bEl.textContent = "Not set";
@@ -664,7 +726,7 @@ function renderIntegrations(data) {
   const localSummaryEl = document.getElementById("int-local-ai-summary");
   if (localSummaryEl) {
     if (localAi.configured && localAi.base_url) {
-      localSummaryEl.textContent = `Configured · ${localAi.base_url}`;
+      localSummaryEl.textContent = `Connected · ${localAi.base_url}`;
       localSummaryEl.className = "badge badge-ok";
     } else {
       localSummaryEl.textContent = "Optional · Not set";
@@ -738,6 +800,42 @@ async function startStravaOAuth() {
   await apiPost("/api/integrations/strava/connect");
   const fresh = await apiGet("/api/integrations");
   renderIntegrations(fresh);
+}
+
+async function saveGarminCredentials() {
+  const keyVal = (document.getElementById("int-garmin-api-key")?.value || "").trim();
+  if (!keyVal) {
+    setGarminIntegrationMessage("Enter your Garmin Connect Personal API Key before saving.", "err");
+    return;
+  }
+  setGarminIntegrationMessage("");
+  const res = await apiPost("/api/integrations", { garmin_api_key: keyVal });
+  const keyInp = document.getElementById("int-garmin-api-key");
+  if (keyInp) keyInp.value = "";
+  renderIntegrations(res);
+  flashIntegrationsSaved();
+  setGarminIntegrationMessage(
+    "Garmin Connect Personal API Key saved securely. The Health tab is now available.",
+    "ok"
+  );
+  loadStatus().catch(() => {});
+}
+
+async function testGarminConnection() {
+  const keyVal = (document.getElementById("int-garmin-api-key")?.value || "").trim();
+  setGarminIntegrationMessage("Testing connection to Garmin Connect Personal API...", "info");
+  const body = keyVal ? { api_key: keyVal } : {};
+  await apiPost("/api/integrations/garmin/test", body);
+  setGarminIntegrationMessage("Connected to Garmin Connect Personal API successfully.", "ok");
+}
+
+async function clearGarminCredentials() {
+  const res = await apiPost("/api/integrations", { garmin_api_key: "" });
+  const keyInp = document.getElementById("int-garmin-api-key");
+  if (keyInp) keyInp.value = "";
+  renderIntegrations(res);
+  flashIntegrationsSaved();
+  setGarminIntegrationMessage("Garmin Connect Personal API Key cleared.", "info");
 }
 
 async function saveAiKeys() {
@@ -876,6 +974,9 @@ function rerenderActiveViewForUnits() {
     renderRecordsCards(state.recordsData);
     renderBestEffortsTable(state.recordsData);
   }
+  if (state.healthData) {
+    renderHealth(state.healthData);
+  }
   if (state.insightsData && state.insightsData.context) {
     renderInsightHorizons(state.insightsData.context);
     renderSelectedInsight();
@@ -953,13 +1054,17 @@ const VIEW_META = {
   activities: ["Activities", "Browse all sessions, GPS routes, and per-second telemetry"],
   photos: ["Photos", "Local gallery of your Strava activity photos"],
   records: ["Records & Personal Bests", "All-time and yearly PRs, best efforts, and top achievements by sport"],
+  health: ["Health", "Daily HRV, resting heart rate, sleep, Body Battery, stress, and steps from Garmin Connect"],
   insights: ["AI Coach Insights", "Manual AI coaching feedback across 7-day, 30-day, and 365-day training windows"],
   sync: ["Sync & API Control Panel", "Incremental Strava sync, rate limits, and archive health"],
   settings: ["Settings", "Appearance, units of measurement, default sport, and sync preferences"],
 };
 
 function switchView(viewName) {
-  if (viewName === "insights" && state.settings.insights_enabled === false) {
+  if (viewName === "insights" && state.settings.ai_configured !== true) {
+    viewName = "monthly";
+  }
+  if (viewName === "health" && state.settings.garmin_configured !== true) {
     viewName = "monthly";
   }
   if (viewName === "photos" && state.settings.photos_enabled !== true) {
@@ -987,11 +1092,13 @@ function switchView(viewName) {
   const isMonthly = viewName === "monthly";
   const isInsights = viewName === "insights";
   const isRecords = viewName === "records";
-  const showGlobalSport = !isMonthly && !isInsights && !isRecords && !hideFilters;
-  const showGlobalYear = !isMonthly && !isInsights && !hideFilters;
+  const isHealth = viewName === "health";
+  const showGlobalSport = !isMonthly && !isInsights && !isRecords && !isHealth && !hideFilters;
+  const showGlobalYear = !isMonthly && !isInsights && !isHealth && !hideFilters;
   document.getElementById("monthly-topbar-controls").style.display = isMonthly ? "flex" : "none";
   document.getElementById("insights-topbar-controls").style.display = isInsights ? "flex" : "none";
   document.getElementById("records-topbar-controls").style.display = isRecords ? "flex" : "none";
+  document.getElementById("health-topbar-controls").style.display = isHealth ? "flex" : "none";
   document.getElementById("filter-sport").style.display = showGlobalSport ? "" : "none";
   document.getElementById("filter-year").style.display = showGlobalYear ? "" : "none";
 
@@ -1018,6 +1125,8 @@ function switchView(viewName) {
     loadPhotos().catch(console.error);
   } else if (viewName === "records") {
     loadRecords().catch(console.error);
+  } else if (viewName === "health") {
+    loadHealth().catch(console.error);
   } else if (viewName === "insights") {
     loadInsights().catch(console.error);
   } else if (viewName === "sync") {
@@ -2825,6 +2934,8 @@ function renderStatus(data) {
   document.getElementById("btn-sync-delta").disabled = sync.running;
   document.getElementById("btn-sync-batch").disabled = sync.running;
   document.getElementById("btn-sync-summary").disabled = sync.running;
+  const syncHealthBtn = document.getElementById("btn-sync-health");
+  if (syncHealthBtn) syncHealthBtn.disabled = sync.running;
   document.getElementById("btn-sync-stop").classList.toggle("hidden", !sync.running);
 
   // Progress
@@ -2865,6 +2976,13 @@ function renderStatus(data) {
   document.getElementById("cov-streams-fill").style.width = `${strPct}%`;
 
   document.getElementById("archive-points").textContent = fmtNumber(archive.total_stream_points);
+  const wDaysEl = document.getElementById("archive-wellness-days");
+  if (wDaysEl) {
+    const wd = archive.wellness_days || 0;
+    wDaysEl.textContent = wd > 0 && archive.latest_wellness_date
+      ? `${fmtNumber(wd)} (latest ${archive.latest_wellness_date})`
+      : fmtNumber(wd);
+  }
   document.getElementById("archive-laps-gear").textContent = `${fmtNumber(archive.laps_count)} / ${fmtNumber(archive.gear_count)}`;
   const photosBytes = archive.photos_bytes || 0;
   document.getElementById("archive-sizes").textContent = photosBytes > 0
@@ -2899,6 +3017,7 @@ function renderStatus(data) {
     else if (state.view === "activities") loadActivities().catch(console.error);
     else if (state.view === "photos") loadPhotos().catch(console.error);
     else if (state.view === "records") loadRecords().catch(console.error);
+    else if (state.view === "health") loadHealth().catch(console.error);
     else if (state.view === "insights") loadInsights().catch(console.error);
   }
   state.wasSyncRunning = Boolean(sync.running);
@@ -2928,13 +3047,454 @@ function connectSyncEvents() {
   state.syncEventSource = es;
 }
 
-async function triggerSync(mode, limit = null) {
+async function triggerSync(mode, limit = null, { wellnessOnly = false } = {}) {
   const wait = document.getElementById("opt-wait-limit").checked;
   try {
-    await apiPost("/api/sync/start", { mode, limit, wait_on_short_limit: wait });
+    await apiPost("/api/sync/start", {
+      mode,
+      limit,
+      wait_on_short_limit: wait,
+      wellness_only: wellnessOnly,
+    });
     switchView("sync");
   } catch (err) {
     alert(err.message);
+  }
+}
+
+// ---------- Health Tab (Garmin Connect Personal API) ----------
+
+function fmtHealthDelta(delta, unit = "", { invertGood = false, decimals = 1 } = {}) {
+  if (delta === null || delta === undefined || Number.isNaN(delta)) return "";
+  const sign = delta > 0 ? "+" : "";
+  const good = invertGood ? delta <= 0 : delta >= 0;
+  const cls = delta === 0 ? "muted" : (good ? "health-delta-good" : "health-delta-warn");
+  return `<span class="${cls}">${sign}${fmtNumber(delta, decimals)}${unit}</span> vs 30d`;
+}
+
+function fmtSleepHours(hours) {
+  if (hours === null || hours === undefined || Number.isNaN(hours)) return "—";
+  const totalMin = Math.round(Number(hours) * 60);
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return `${h}h ${String(m).padStart(2, "0")}m`;
+}
+
+async function loadHealth() {
+  const seq = ++state.reqSeq.health;
+  const days = Number(state.healthDays ?? 30);
+  const data = await apiGet(`/api/wellness?days=${encodeURIComponent(days)}`);
+  if (seq !== state.reqSeq.health) return;
+  state.healthData = data;
+  renderHealth(data);
+}
+
+function renderHealth(data) {
+  const cov = data?.coverage || { total_days: 0 };
+  const emptyEl = document.getElementById("health-empty-state");
+  const contentEl = document.getElementById("health-content");
+  if (!cov.total_days) {
+    if (emptyEl) emptyEl.classList.remove("hidden");
+    if (contentEl) contentEl.classList.add("hidden");
+    return;
+  }
+  if (emptyEl) emptyEl.classList.add("hidden");
+  if (contentEl) contentEl.classList.remove("hidden");
+
+  const k = data.kpis || {};
+  const hrv = k.hrv || {};
+  const rhr = k.resting_hr || {};
+  const slp = k.sleep_hours || {};
+  const slpSc = k.sleep_score || {};
+  const ready = k.readiness || {};
+  const tsb = k.tsb || {};
+
+  document.getElementById("h-kpi-hrv").textContent =
+    hrv.avg_7d !== null && hrv.avg_7d !== undefined
+      ? `${fmtNumber(hrv.avg_7d, 1)} ms`
+      : (hrv.latest !== null && hrv.latest !== undefined ? `${fmtNumber(hrv.latest, 1)} ms` : "—");
+  document.getElementById("h-kpi-hrv-meta").innerHTML = hrv.delta_7d_vs_30d !== null && hrv.delta_7d_vs_30d !== undefined
+    ? `Latest: ${fmtNumber(hrv.latest, 1)} ms · ${fmtHealthDelta(hrv.delta_7d_vs_30d, " ms", { decimals: 1 })}`
+    : (hrv.latest_date ? `Latest: ${hrv.latest_date}` : "No HRV data");
+
+  document.getElementById("h-kpi-rhr").textContent =
+    rhr.avg_7d !== null && rhr.avg_7d !== undefined
+      ? `${fmtNumber(rhr.avg_7d, 1)} bpm`
+      : (rhr.latest !== null && rhr.latest !== undefined ? `${fmtNumber(rhr.latest, 1)} bpm` : "—");
+  document.getElementById("h-kpi-rhr-meta").innerHTML = rhr.delta_7d_vs_30d !== null && rhr.delta_7d_vs_30d !== undefined
+    ? `Latest: ${fmtNumber(rhr.latest, 1)} bpm · ${fmtHealthDelta(rhr.delta_7d_vs_30d, " bpm", { invertGood: true, decimals: 1 })}`
+    : (rhr.latest_date ? `Latest: ${rhr.latest_date}` : "No Resting HR data");
+
+  document.getElementById("h-kpi-sleep").textContent =
+    slp.avg_7d !== null && slp.avg_7d !== undefined
+      ? fmtSleepHours(slp.avg_7d)
+      : (slp.latest !== null && slp.latest !== undefined ? fmtSleepHours(slp.latest) : "—");
+  const scorePart = slpSc.avg_7d !== null && slpSc.avg_7d !== undefined
+    ? `Score 7d: ${fmtNumber(slpSc.avg_7d, 0)}/100`
+    : (slp.delta_7d_vs_30d !== null && slp.delta_7d_vs_30d !== undefined
+        ? fmtHealthDelta(slp.delta_7d_vs_30d, "h", { decimals: 2 })
+        : "No sleep data");
+  document.getElementById("h-kpi-sleep-meta").innerHTML = slp.latest !== null && slp.latest !== undefined
+    ? `Last night: ${fmtSleepHours(slp.latest)} · ${scorePart}`
+    : scorePart;
+
+  const hasBodyBattery = ready.latest !== null && ready.latest !== undefined;
+  const stressKpi = k.stress || {};
+  const fourthLabel = document.getElementById("h-kpi-fourth-label");
+  const fourthVal = document.getElementById("h-kpi-fourth");
+  const fourthMeta = document.getElementById("h-kpi-fourth-meta");
+  if (hasBodyBattery) {
+    fourthLabel.textContent = "Body Battery";
+    fourthVal.textContent = `${fmtNumber(ready.avg_7d ?? ready.latest, 0)} / 100`;
+    fourthMeta.innerHTML = ready.delta_7d_vs_30d !== null && ready.delta_7d_vs_30d !== undefined
+      ? `Latest peak: ${fmtNumber(ready.latest, 0)} · ${fmtHealthDelta(ready.delta_7d_vs_30d, "", { decimals: 0 })}`
+      : `Latest peak: ${fmtNumber(ready.latest, 0)}`;
+  } else {
+    fourthLabel.textContent = "Avg Stress";
+    fourthVal.textContent = stressKpi.avg_7d !== null && stressKpi.avg_7d !== undefined
+      ? `${fmtNumber(stressKpi.avg_7d, 0)} / 100`
+      : (stressKpi.latest !== null && stressKpi.latest !== undefined ? `${fmtNumber(stressKpi.latest, 0)} / 100` : "—");
+    fourthMeta.innerHTML = stressKpi.delta_7d_vs_30d !== null && stressKpi.delta_7d_vs_30d !== undefined
+      ? `Latest: ${fmtNumber(stressKpi.latest, 0)} · ${fmtHealthDelta(stressKpi.delta_7d_vs_30d, "", { invertGood: true, decimals: 0 })}`
+      : "No Body Battery / Stress data";
+  }
+
+  const covHint = document.getElementById("health-coverage-hint");
+  if (covHint) {
+    covHint.textContent = `${fmtNumber(cov.total_days)} days archived (${cov.oldest_date} → ${cov.newest_date})`;
+  }
+
+  // 5th KPI: VO2 Max
+  const vo2 = k.vo2_max || {};
+  const vo2Cyc = k.vo2_max_cycling || {};
+  const vo2ValEl = document.getElementById("h-kpi-vo2");
+  const vo2MetaEl = document.getElementById("h-kpi-vo2-meta");
+  if (vo2ValEl && vo2MetaEl) {
+    const primaryVo2 = vo2.latest ?? vo2Cyc.latest;
+    if (primaryVo2 !== null && primaryVo2 !== undefined) {
+      vo2ValEl.textContent = `${fmtNumber(primaryVo2, 1)}`;
+      const parts = [];
+      if (vo2.latest !== null && vo2.latest !== undefined && vo2Cyc.latest !== null && vo2Cyc.latest !== undefined) {
+        parts.push(`Cycling: ${fmtNumber(vo2Cyc.latest, 1)}`);
+      }
+      if (vo2.delta_7d_vs_30d !== null && vo2.delta_7d_vs_30d !== undefined) {
+        parts.push(fmtHealthDelta(vo2.delta_7d_vs_30d, "", { decimals: 1 }));
+      } else if (vo2.latest_date || vo2Cyc.latest_date) {
+        parts.push(`Latest: ${escapeHtml(vo2.latest_date || vo2Cyc.latest_date)}`);
+      }
+      vo2MetaEl.innerHTML = parts.join(" · ") || "ml/kg/min";
+    } else {
+      vo2ValEl.textContent = "—";
+      vo2MetaEl.textContent = "No VO2 Max data yet";
+    }
+  }
+
+  renderHealthCharts(data);
+}
+
+function renderHealthCharts(data) {
+  const s = data?.series || {};
+  const dates = s.dates || [];
+  if (!dates.length) return;
+  const c = getThemeColors();
+
+  // 1. Recovery Trends: HRV (bars + 7d avg) & Resting HR (right axis)
+  const chRec = getChart("chart-health-recovery");
+  chRec.setOption({
+    tooltip: axisTooltip(c),
+    legend: { top: 0, textStyle: { color: c.muted, fontSize: 12 } },
+    grid: { left: 48, right: 52, top: 38, bottom: 28 },
+    xAxis: {
+      type: "category",
+      data: dates,
+      axisLabel: { color: c.muted, fontSize: 11 },
+      axisLine: { lineStyle: { color: c.grid } },
+    },
+    yAxis: [
+      {
+        type: "value",
+        name: "HRV (ms)",
+        nameTextStyle: { color: c.muted, fontSize: 11 },
+        scale: true,
+        axisLabel: { color: c.muted, fontSize: 11 },
+        splitLine: { lineStyle: { color: c.grid } },
+      },
+      {
+        type: "value",
+        name: "RHR (bpm)",
+        nameTextStyle: { color: c.muted, fontSize: 11 },
+        scale: true,
+        axisLabel: { color: c.muted, fontSize: 11 },
+        splitLine: { show: false },
+      },
+    ],
+    series: [
+      {
+        name: "HRV (ms)",
+        type: "bar",
+        yAxisIndex: 0,
+        data: s.hrv,
+        barMaxWidth: 22,
+        itemStyle: { color: c.cyan, opacity: 0.35, borderRadius: [4, 4, 0, 0] },
+      },
+      {
+        name: "HRV 7d Avg",
+        type: "line",
+        yAxisIndex: 0,
+        data: s.hrv_7d,
+        smooth: true,
+        showSymbol: false,
+        lineStyle: { color: c.cyan, width: 2.5 },
+      },
+      {
+        name: "Resting HR (bpm)",
+        type: "line",
+        yAxisIndex: 1,
+        data: s.resting_hr,
+        smooth: true,
+        showSymbol: false,
+        connectNulls: true,
+        lineStyle: { color: c.orange, width: 2 },
+      },
+    ],
+  }, true);
+
+  // 2. Sleep Stages & Sleep Score
+  const chSleep = getChart("chart-health-sleep");
+  const hasStages =
+    (s.sleep_deep_hours || []).some((v) => v !== null && v > 0) ||
+    (s.sleep_rem_hours || []).some((v) => v !== null && v > 0) ||
+    (s.sleep_light_hours || []).some((v) => v !== null && v > 0);
+  const sleepSeries = [];
+  if (hasStages) {
+    sleepSeries.push(
+      {
+        name: "Deep (h)",
+        type: "bar",
+        stack: "sleep",
+        yAxisIndex: 0,
+        data: s.sleep_deep_hours,
+        barMaxWidth: 22,
+        itemStyle: { color: c.dark ? "#0284c7" : "#0369a1", opacity: 0.85 },
+      },
+      {
+        name: "REM (h)",
+        type: "bar",
+        stack: "sleep",
+        yAxisIndex: 0,
+        data: s.sleep_rem_hours,
+        barMaxWidth: 22,
+        itemStyle: { color: c.cyan, opacity: 0.78 },
+      },
+      {
+        name: "Light (h)",
+        type: "bar",
+        stack: "sleep",
+        yAxisIndex: 0,
+        data: s.sleep_light_hours,
+        barMaxWidth: 22,
+        itemStyle: { color: c.cyan, opacity: 0.30, borderRadius: [4, 4, 0, 0] },
+      }
+    );
+  } else {
+    sleepSeries.push({
+      name: "Sleep (h)",
+      type: "bar",
+      yAxisIndex: 0,
+      data: s.sleep_hours,
+      barMaxWidth: 22,
+      itemStyle: { color: c.cyan, opacity: 0.38, borderRadius: [4, 4, 0, 0] },
+    });
+  }
+  if ((s.sleep_score || []).some((v) => v !== null)) {
+    sleepSeries.push({
+      name: "Sleep Score",
+      type: "line",
+      yAxisIndex: 1,
+      data: s.sleep_score,
+      smooth: true,
+      showSymbol: false,
+      connectNulls: true,
+      lineStyle: { color: c.green, width: 2.2 },
+      itemStyle: { color: c.green },
+    });
+  }
+  chSleep.setOption({
+    tooltip: axisTooltip(c),
+    legend: { top: 0, textStyle: { color: c.muted, fontSize: 12 } },
+    grid: { left: 46, right: 48, top: 38, bottom: 28 },
+    xAxis: {
+      type: "category",
+      data: dates,
+      axisLabel: { color: c.muted, fontSize: 11 },
+      axisLine: { lineStyle: { color: c.grid } },
+    },
+    yAxis: [
+      {
+        type: "value",
+        name: "Hours",
+        nameTextStyle: { color: c.muted, fontSize: 11 },
+        axisLabel: { color: c.muted, fontSize: 11 },
+        splitLine: { lineStyle: { color: c.grid } },
+      },
+      {
+        type: "value",
+        name: "Score",
+        min: 0,
+        max: 100,
+        nameTextStyle: { color: c.muted, fontSize: 11 },
+        axisLabel: { color: c.muted, fontSize: 11 },
+        splitLine: { show: false },
+      },
+    ],
+    series: sleepSeries,
+  }, true);
+
+  // 3. Body Battery & Stress (shared 0-100 scale)
+  const chStress = getChart("chart-health-stress");
+  if (chStress) {
+    const bbStressSeries = [];
+    if ((s.readiness || []).some((v) => v !== null)) {
+      bbStressSeries.push({
+        name: "Body Battery",
+        type: "bar",
+        data: s.readiness,
+        barMaxWidth: 22,
+        itemStyle: { color: c.cyan, opacity: 0.42, borderRadius: [4, 4, 0, 0] },
+      });
+    }
+    if ((s.stress || []).some((v) => v !== null)) {
+      bbStressSeries.push({
+        name: "Avg Stress",
+        type: "line",
+        data: s.stress,
+        smooth: true,
+        showSymbol: false,
+        connectNulls: true,
+        lineStyle: { color: c.orange, width: 2.2 },
+        itemStyle: { color: c.orange },
+      });
+    }
+    chStress.setOption({
+      tooltip: axisTooltip(c),
+      legend: { top: 0, textStyle: { color: c.muted, fontSize: 12 } },
+      grid: { left: 46, right: 24, top: 38, bottom: 28 },
+      xAxis: {
+        type: "category",
+        data: dates,
+        axisLabel: { color: c.muted, fontSize: 11 },
+        axisLine: { lineStyle: { color: c.grid } },
+      },
+      yAxis: {
+        type: "value",
+        name: "0–100",
+        min: 0,
+        max: 100,
+        nameTextStyle: { color: c.muted, fontSize: 11 },
+        axisLabel: { color: c.muted, fontSize: 11 },
+        splitLine: { lineStyle: { color: c.grid } },
+      },
+      series: bbStressSeries,
+    }, true);
+  }
+
+  // 4. VO2 Max Trend (same row as Daily Steps & Goal)
+  const hasVo2 = (s.vo2_max || []).some((v) => v !== null);
+  const hasVo2Cyc = (s.vo2_max_cycling || []).some((v) => v !== null);
+  const chVo2 = getChart("chart-health-vo2");
+  if (chVo2) {
+    const vo2Series = [];
+    if (hasVo2) {
+      vo2Series.push({
+        name: "VO2 Max",
+        type: "line",
+        data: s.vo2_max,
+        smooth: true,
+        showSymbol: true,
+        symbolSize: 5,
+        connectNulls: true,
+        lineStyle: { color: c.orange, width: 2.5 },
+        itemStyle: { color: c.orange },
+      });
+    }
+    if (hasVo2Cyc) {
+      vo2Series.push({
+        name: "VO2 Max (Cycling)",
+        type: "line",
+        data: s.vo2_max_cycling,
+        smooth: true,
+        showSymbol: true,
+        symbolSize: 5,
+        connectNulls: true,
+        lineStyle: { color: c.cyan, width: 2.2 },
+        itemStyle: { color: c.cyan },
+      });
+    }
+    chVo2.setOption({
+      tooltip: axisTooltip(c),
+      legend: { top: 0, textStyle: { color: c.muted, fontSize: 12 } },
+      grid: { left: 48, right: 24, top: 38, bottom: 28 },
+      xAxis: {
+        type: "category",
+        data: dates,
+        axisLabel: { color: c.muted, fontSize: 11 },
+        axisLine: { lineStyle: { color: c.grid } },
+      },
+      yAxis: {
+        type: "value",
+        name: "ml/kg/min",
+        scale: true,
+        nameTextStyle: { color: c.muted, fontSize: 11 },
+        axisLabel: { color: c.muted, fontSize: 11 },
+        splitLine: { lineStyle: { color: c.grid } },
+      },
+      series: vo2Series,
+    }, true);
+  }
+
+  // 5. Daily Steps & Step Goal Target Line
+  const chSteps = getChart("chart-health-steps");
+  if (chSteps) {
+    const stepsSeries = [
+      {
+        name: "Steps",
+        type: "bar",
+        data: s.steps,
+        barMaxWidth: 22,
+        itemStyle: { color: c.cyan, opacity: 0.45, borderRadius: [4, 4, 0, 0] },
+      },
+    ];
+    if ((s.step_goal || []).some((v) => v !== null)) {
+      stepsSeries.push({
+        name: "Step Goal",
+        type: "line",
+        data: s.step_goal,
+        step: "middle",
+        showSymbol: false,
+        connectNulls: true,
+        lineStyle: { color: c.orange, width: 2, type: "dashed" },
+        itemStyle: { color: c.orange },
+      });
+    }
+    chSteps.setOption({
+      tooltip: axisTooltip(c),
+      legend: { top: 0, textStyle: { color: c.muted, fontSize: 12 } },
+      grid: { left: 54, right: 24, top: 38, bottom: 28 },
+      xAxis: {
+        type: "category",
+        data: dates,
+        axisLabel: { color: c.muted, fontSize: 11 },
+        axisLine: { lineStyle: { color: c.grid } },
+      },
+      yAxis: {
+        type: "value",
+        name: "Steps",
+        nameTextStyle: { color: c.muted, fontSize: 11 },
+        axisLabel: { color: c.muted, fontSize: 11 },
+        splitLine: { lineStyle: { color: c.grid } },
+      },
+      series: stepsSeries,
+    }, true);
   }
 }
 
@@ -4327,11 +4887,23 @@ function initApp() {
   document.getElementById("btn-toggle-strava-panel").addEventListener("click", () => {
     setIntegrationPanelOpen("strava", !intPanelState.stravaOpen);
   });
+  document.getElementById("btn-toggle-garmin-panel").addEventListener("click", () => {
+    setIntegrationPanelOpen("garmin", !intPanelState.garminOpen);
+  });
   document.getElementById("btn-toggle-ai-panel").addEventListener("click", () => {
     setIntegrationPanelOpen("ai", !intPanelState.aiOpen);
   });
   document.getElementById("btn-toggle-local-ai-panel").addEventListener("click", () => {
     setIntegrationPanelOpen("localAi", !intPanelState.localAiOpen);
+  });
+  document.getElementById("btn-int-save-garmin").addEventListener("click", () => {
+    saveGarminCredentials().catch((err) => setGarminIntegrationMessage(err.message, "err"));
+  });
+  document.getElementById("btn-int-test-garmin").addEventListener("click", () => {
+    testGarminConnection().catch((err) => setGarminIntegrationMessage(err.message, "err"));
+  });
+  document.getElementById("btn-clear-garmin").addEventListener("click", () => {
+    clearGarminCredentials().catch((err) => setGarminIntegrationMessage(err.message, "err"));
   });
   document.getElementById("btn-int-save-strava").addEventListener("click", () => {
     saveStravaCredentials().catch((err) => setStravaIntegrationMessage(err.message, "err"));
@@ -4420,11 +4992,12 @@ function initApp() {
     else if (e.key === "ArrowRight") openPhotoLightbox(state.lightboxIndex + 1);
   });
 
-  document.getElementById("set-insights-enabled").addEventListener("change", (e) => {
-    const enabled = e.target.checked;
-    state.settings.insights_enabled = enabled;
-    applyInsightsVisibility();
-    persistSettings({ insights_enabled: enabled }).catch((err) => alert(err.message));
+  document.getElementById("health-range").addEventListener("change", (e) => {
+    state.healthDays = Number(e.target.value);
+    loadHealth().catch(console.error);
+  });
+  document.getElementById("btn-health-empty-sync").addEventListener("click", () => {
+    triggerSync("delta", null, { wellnessOnly: true });
   });
 
   document.getElementById("set-ai-cloud-timeout").addEventListener("change", (e) => {
@@ -4475,6 +5048,7 @@ function initApp() {
   document.getElementById("btn-sync-delta").addEventListener("click", () => triggerSync("delta"));
   document.getElementById("btn-sync-batch").addEventListener("click", () => triggerSync("delta", 25));
   document.getElementById("btn-sync-summary").addEventListener("click", () => triggerSync("summary_only"));
+  document.getElementById("btn-sync-health").addEventListener("click", () => triggerSync("delta", null, { wellnessOnly: true }));
   document.getElementById("btn-sync-stop").addEventListener("click", async () => {
     try {
       await apiPost("/api/sync/stop");

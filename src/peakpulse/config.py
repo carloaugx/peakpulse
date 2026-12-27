@@ -49,12 +49,26 @@ class Settings:
     client_secret: str | None
     data_dir: Path
     oauth_port: int = 8000
+    garmin_api_key: str | None = None
     gemini_api_key: str | None = None
     openai_api_key: str | None = None
     anthropic_api_key: str | None = None
     local_ai_base_url: str | None = None
     local_ai_api_key: str | None = None
     config_dir: Path | None = None
+
+    @property
+    def has_garmin_credentials(self) -> bool:
+        return bool(self.garmin_api_key and self.garmin_api_key.strip())
+
+    @property
+    def has_ai_credentials(self) -> bool:
+        return bool(
+            self.gemini_api_key
+            or self.openai_api_key
+            or self.anthropic_api_key
+            or self.local_ai_base_url
+        )
 
     @property
     def effective_config_dir(self) -> Path:
@@ -104,6 +118,7 @@ def load_settings(data_dir: Path | None = None) -> Settings:
         client_secret=_pick("STRAVA_CLIENT_SECRET"),
         data_dir=resolved_data,
         oauth_port=port,
+        garmin_api_key=_pick("GARMIN_API_KEY"),
         gemini_api_key=_pick("GEMINI_API_KEY"),
         openai_api_key=_pick("OPENAI_API_KEY"),
         anthropic_api_key=_pick("ANTHROPIC_API_KEY"),
