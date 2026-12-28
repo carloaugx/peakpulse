@@ -10,7 +10,7 @@
   <img src="assets/screenshots/overview.png" alt="PeakPulse multi-year Overview dashboard" width="760" />
 </p>
 <p align="center">
-  <img src="assets/screenshots/app.png" alt="PeakPulse Monthly dashboard on Linux" width="760" />
+  <img src="assets/screenshots/app.png" alt="PeakPulse Training dashboard on Linux" width="760" />
 </p>
 <p align="center">
   <img src="assets/screenshots/places.png" alt="PeakPulse Places and GPS Heatmap" width="760" />
@@ -35,9 +35,9 @@ This project was generated using the **[Antigravity](https://antigravity.google/
 
 ## Features
 
-- **Monthly dashboard (default landing view)** — focused view of the current month with dynamic sport filter (showing only sports performed in that month), **Compare** mode defaulting to *Previous Month* (also *Off*, *Same Month Last Year*, or *Both*), cumulative distance curve, daily volume, session speed/HR trends, **Heart Rate Zones (Z1–Z5) &amp; Polarization** computed locally from per-second Parquet streams, and clickable session list
+- **Training dashboard (default landing view)** — focused monthly view with dynamic sport filter (showing only sports performed in that month), **Compare** mode defaulting to *Previous Month* (also *Off*, *Same Month Last Year*, or *Both*), cumulative distance curve, daily volume, session speed/HR trends, **Heart Rate Zones (Z1–Z5) &amp; Polarization** computed locally from per-second Parquet streams, and clickable session list
 - **Overview dashboard** — multi-year KPIs, yearly progression, monthly distance &amp; elevation volume, GitHub-style daily activity calendar heatmap, **Annual Relative Effort** (Strava `suffer_score` with local TRIMP fallback and 3-month rolling trend), and **Sport Distribution**
-- **Garmin Connect Health dashboard (optional, auto-enabled)** — connects directly to the official free **Garmin Connect Personal API** (no third-party bridges or unofficial scrapers) to sync and visualize daily **VO2 Max** (Running/Generic &amp; Cycling MaxMET), **HRV (RMSSD + 7-day rolling average)**, **Resting Heart Rate**, **Sleep Stages (Deep, REM, Light) &amp; Sleep Score**, **Body Battery Peak &amp; Average Stress**, and **Daily Steps vs Garmin Step Goal**, with 7-day vs 30-day trend deltas and instant range switching (`30d` default, `90d`, `180d`, `365d`, `All Time`)
+- **Garmin Connect Health dashboard (optional, auto-enabled)** — connects directly to the official free **Garmin Connect Personal API** (no third-party bridges or unofficial scrapers) to sync and visualize daily **VO2 Max &amp; Intensity Minutes** (Running/Generic &amp; Cycling MaxMET paired with Vigorous &amp; Moderate aerobic minutes), **HRV (RMSSD + 7-day rolling average)**, **Resting Heart Rate**, **Sleep Stages (Deep, REM, Light) &amp; Sleep Score**, **Body Battery Peak &amp; Average Stress**, and **Daily Steps vs Garmin Step Goal**, with 7-day vs 30-day trend deltas and instant range switching (`30d` default, `90d`, `180d`, `365d`, `All Time`)
 - **AI Coach Insights (Cloud AI &amp; 100% Local AI, auto-enabled)** — supports both **Cloud AI** (**Google Gemini**, **OpenAI**, **Anthropic Claude**) and **Local AI** (**Ollama**, **LM Studio**, or any OpenAI-compatible server for 100% offline, zero-token coaching) with automatic model discovery (`ListModels`, `/api/tags`, `/v1/models`), grammar-constrained `json_schema` output, zero-token local KPI snapshots (`7d / 30d / 365d`), **automatic Garmin Health recovery enrichment** (correlating workouts with 7d/30d VO2 Max, HRV, resting HR, sleep, Body Battery, and stress when configured), structured coaching cards (verdict, 7-day review with laps, pacing/cardiac drift &amp; notes, trends, strengths, watch-outs, next steps), per-sport saved athlete goals, Italian/English output, and persistent SQLite report history
 - **Places &amp; Heatmap** — interactive GPS heatmap and route explorer powered by Leaflet + `leaflet.heat` with **Clean Light**, **Dark Matter**, **Satellite**, and **Topographic** basemaps, multi-color heatmaps/routes/pins (*Fire Glow*, *By Sport*, *By Year*), automatic locality clustering &amp; cross-sport municipality merging via cached OpenStreetMap Nominatim reverse geocoding, expandable per-locality activity lists, and *Home Base* / *Fit All* navigation
 - **Activities explorer &amp; per-second telemetry** — search by activity title or starting city, filter by **Races Only** (from Strava `workout_type` tags), narrow by distance with an adaptive **dual-handle distance range slider (`min–max km` / `mi`)**, sort by any column, and inspect any session with an interactive GPS route map, zoomable multi-channel ECharts telemetry (heart rate, speed, altitude), and Laps / Metric Splits tables
@@ -79,7 +79,7 @@ This project was generated using the **[Antigravity](https://antigravity.google/
 Download the `.flatpak` bundle from the latest GitHub Release (or build it locally with `./packaging/flatpak/build-flatpak.sh`) and install it:
 
 ```bash
-flatpak install --user peakpulse-1.0.0-x86_64.flatpak
+flatpak install --user peakpulse-1.0.1-x86_64.flatpak
 flatpak run io.github.carloaugx.PeakPulse
 ```
 

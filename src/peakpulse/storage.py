@@ -247,6 +247,8 @@ CREATE TABLE IF NOT EXISTS wellness_daily (
     weight REAL,
     steps INTEGER,
     step_goal INTEGER,
+    moderate_intensity_mins INTEGER,
+    vigorous_intensity_mins INTEGER,
     ctl REAL,
     atl REAL,
     ramp_rate REAL,
@@ -421,12 +423,19 @@ class Storage:
         if "step_goal" not in w_cols:
             self.conn.execute("ALTER TABLE wellness_daily ADD COLUMN step_goal INTEGER")
             self.conn.commit()
-        for col_name in ("sleep_deep_secs", "sleep_rem_secs", "sleep_light_secs", "sleep_awake_secs"):
+        for col_name in (
+            "sleep_deep_secs",
+            "sleep_rem_secs",
+            "sleep_light_secs",
+            "sleep_awake_secs",
+            "moderate_intensity_mins",
+            "vigorous_intensity_mins",
+        ):
             if col_name not in w_cols:
                 self.conn.execute(f"ALTER TABLE wellness_daily ADD COLUMN {col_name} INTEGER")
                 self.conn.commit()
 
-        if self.get_sync_state("garmin_health_reparse_v4") != "true":
+        if self.get_sync_state("garmin_health_reparse_v5") != "true":
             rows = self.conn.execute(
                 "SELECT date, raw_json FROM wellness_daily WHERE source = 'garmin' AND raw_json IS NOT NULL"
             ).fetchall()
@@ -462,6 +471,8 @@ class Storage:
                                 sleep_rem_secs = COALESCE(?, sleep_rem_secs),
                                 sleep_light_secs = COALESCE(?, sleep_light_secs),
                                 sleep_awake_secs = COALESCE(?, sleep_awake_secs),
+                                moderate_intensity_mins = COALESCE(?, moderate_intensity_mins),
+                                vigorous_intensity_mins = COALESCE(?, vigorous_intensity_mins),
                                 vo2_max = COALESCE(?, vo2_max),
                                 vo2_max_cycling = COALESCE(?, vo2_max_cycling)
                             WHERE date = ?
@@ -475,13 +486,15 @@ class Storage:
                                 item.get("sleep_rem_secs"),
                                 item.get("sleep_light_secs"),
                                 item.get("sleep_awake_secs"),
+                                item.get("moderate_intensity_mins"),
+                                item.get("vigorous_intensity_mins"),
                                 item.get("vo2_max"),
                                 item.get("vo2_max_cycling"),
                                 r["date"],
                             ),
                         )
                 self.conn.commit()
-            self.set_sync_state("garmin_health_reparse_v4", "true")
+            self.set_sync_state("garmin_health_reparse_v5", "true")
 
     def close(self) -> None:
         self.conn.close()
@@ -3495,7 +3508,9 @@ class Storage:
                 sleep_secs, sleep_deep_secs, sleep_rem_secs, sleep_light_secs, sleep_awake_secs,
                 sleep_score, sleep_quality, readiness,
                 stress, fatigue, soreness, mood,
-                weight, steps, step_goal, ctl, atl, ramp_rate, sp_o2, respiration,
+                weight, steps, step_goal,
+                moderate_intensity_mins, vigorous_intensity_mins,
+                ctl, atl, ramp_rate, sp_o2, respiration,
                 vo2_max, vo2_max_cycling,
                 raw_json, updated_at
             ) VALUES (
@@ -3503,7 +3518,9 @@ class Storage:
                 ?, ?, ?, ?, ?,
                 ?, ?, ?,
                 ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?,
+                ?, ?, ?, ?, ?,
                 ?, ?,
                 ?, ?
             )
@@ -3527,6 +3544,8 @@ class Storage:
                 weight = COALESCE(excluded.weight, wellness_daily.weight),
                 steps = COALESCE(excluded.steps, wellness_daily.steps),
                 step_goal = COALESCE(excluded.step_goal, wellness_daily.step_goal),
+                moderate_intensity_mins = COALESCE(excluded.moderate_intensity_mins, wellness_daily.moderate_intensity_mins),
+                vigorous_intensity_mins = COALESCE(excluded.vigorous_intensity_mins, wellness_daily.vigorous_intensity_mins),
                 ctl = COALESCE(excluded.ctl, wellness_daily.ctl),
                 atl = COALESCE(excluded.atl, wellness_daily.atl),
                 ramp_rate = COALESCE(excluded.ramp_rate, wellness_daily.ramp_rate),
@@ -3558,6 +3577,8 @@ class Storage:
                 record.get("weight"),
                 record.get("steps"),
                 record.get("step_goal"),
+                record.get("moderate_intensity_mins"),
+                record.get("vigorous_intensity_mins"),
                 record.get("ctl"),
                 record.get("atl"),
                 record.get("ramp_rate"),
@@ -3623,6 +3644,8 @@ class Storage:
                     "weight": [],
                     "steps": [],
                     "step_goal": [],
+                    "moderate_intensity_mins": [],
+                    "vigorous_intensity_mins": [],
                     "ctl": [],
                     "atl": [],
                     "tsb": [],
@@ -3639,6 +3662,7 @@ class Storage:
                 sleep_deep_secs, sleep_rem_secs, sleep_light_secs, sleep_awake_secs,
                 sleep_score, sleep_quality,
                 readiness, stress, fatigue, soreness, mood, weight, steps, step_goal,
+                moderate_intensity_mins, vigorous_intensity_mins,
                 ctl, atl, ramp_rate, sp_o2, respiration, vo2_max, vo2_max_cycling
             FROM wellness_daily
             ORDER BY date ASC
@@ -3749,6 +3773,8 @@ class Storage:
         weight_s: list[float | None] = []
         steps_s: list[int | None] = []
         step_goal_s: list[int | None] = []
+        mod_mins_s: list[int | None] = []
+        vig_mins_s: list[int | None] = []
         ctl_s: list[float | None] = []
         atl_s: list[float | None] = []
         tsb_s: list[float | None] = []
@@ -3781,6 +3807,8 @@ class Storage:
             weight_s.append(round(float(r["weight"]), 1) if r["weight"] is not None else None)
             steps_s.append(int(r["steps"]) if r["steps"] is not None else None)
             step_goal_s.append(int(r["step_goal"]) if r["step_goal"] is not None else None)
+            mod_mins_s.append(int(r["moderate_intensity_mins"]) if r["moderate_intensity_mins"] is not None else None)
+            vig_mins_s.append(int(r["vigorous_intensity_mins"]) if r["vigorous_intensity_mins"] is not None else None)
             ctl_v = round(float(r["ctl"]), 1) if r["ctl"] is not None else None
             atl_v = round(float(r["atl"]), 1) if r["atl"] is not None else None
             ctl_s.append(ctl_v)
@@ -3831,6 +3859,8 @@ class Storage:
                 "weight": weight_s,
                 "steps": steps_s,
                 "step_goal": step_goal_s,
+                "moderate_intensity_mins": mod_mins_s,
+                "vigorous_intensity_mins": vig_mins_s,
                 "ctl": ctl_s,
                 "atl": atl_s,
                 "tsb": tsb_s,

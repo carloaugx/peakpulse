@@ -6,7 +6,7 @@
   <title>PeakPulse</title>
   <link rel="icon" type="image/png" href="/assets/icon.png" />
   <link rel="stylesheet" href="/static/vendor/leaflet.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=16" />
+  <link rel="stylesheet" href="/static/styles.css?v=17" />
   <script src="/static/vendor/echarts.min.js"></script>
   <script src="/static/vendor/leaflet.js"></script>
   <script src="/static/vendor/leaflet-heat.js"></script>
@@ -30,13 +30,25 @@
 
       <nav class="nav">
         <button class="nav-item active" data-view="monthly">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <rect x="3" y="4" width="18" height="18" rx="2" />
-            <line x1="16" y1="2" x2="16" y2="6" />
-            <line x1="8" y1="2" x2="8" y2="6" />
-            <line x1="3" y1="10" x2="21" y2="10" />
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="10" y1="2" x2="14" y2="2" />
+            <line x1="12" y1="14" x2="15" y2="11" />
+            <circle cx="12" cy="14" r="8" />
           </svg>
-          <span>Monthly</span>
+          <span>Training</span>
+        </button>
+        <button class="nav-item hidden" id="nav-health" data-view="health">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z" />
+            <path d="M3.22 12H9.5l.5-1 2 4.5 2-7 1.5 3.5h5.27" />
+          </svg>
+          <span>Health</span>
+        </button>
+        <button class="nav-item hidden" id="nav-insights" data-view="insights">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8L12 2z" />
+          </svg>
+          <span>Insights</span>
         </button>
         <button class="nav-item" data-view="overview">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -79,18 +91,6 @@
           </svg>
           <span>Records</span>
         </button>
-        <button class="nav-item hidden" id="nav-health" data-view="health">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
-          </svg>
-          <span>Health</span>
-        </button>
-        <button class="nav-item hidden" id="nav-insights" data-view="insights">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8L12 2z" />
-          </svg>
-          <span>Insights</span>
-        </button>
         <button class="nav-item" data-view="settings">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="3" />
@@ -131,8 +131,8 @@
       <!-- Top Bar -->
       <header class="topbar">
         <div class="topbar-title">
-          <h1 id="page-title">Monthly</h1>
-          <span id="page-subtitle" class="subtitle">Current month progress and sessions</span>
+          <h1 id="page-title">Training</h1>
+          <span id="page-subtitle" class="subtitle">Monthly progress vs previous month &amp; last year</span>
         </div>
         <div class="topbar-controls" id="global-filters">
           <div id="monthly-topbar-controls" class="month-nav">
@@ -1005,8 +1005,8 @@
           <div class="chart-grid-2">
             <div class="card" id="health-vo2-card">
               <div class="card-header">
-                <h2>VO2 Max Trend</h2>
-                <span class="card-hint">ml/kg/min (Garmin MaxMET)</span>
+                <h2>VO2 Max &amp; Intensity Minutes</h2>
+                <span class="card-hint">ml/kg/min &amp; Vigorous / Moderate min</span>
               </div>
               <div id="chart-health-vo2" class="chart-box"></div>
             </div>
@@ -1416,6 +1416,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=100"></script>
+  <script src="/static/app.js?v=106"></script>
 </body>
 </html>

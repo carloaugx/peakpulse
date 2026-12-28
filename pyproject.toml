@@ -1,6 +1,6 @@
 [project]
 name = "peakpulse"
-version = "1.0.0"
+version = "1.0.1"
 description = "PeakPulse — Local-first endurance analytics, Garmin health, and AI coaching desktop app (SQLite + Parquet)."
 readme = "README.md"
 requires-python = ">=3.11"

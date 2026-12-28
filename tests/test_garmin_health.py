@@ -56,6 +56,7 @@ def test_merge_garmin_health_payloads() -> None:
                 "calendarDate": "2026-06-15",
                 "heartRate": {"restingValue": 47, "minValue": 45, "maxValue": 140},
                 "movement": {"steps": {"value": 10420, "goal": 12000}},
+                "intensityMinutes": {"goal": 150, "moderate": 6, "vigorous": 58},
                 "stress": {"avgLevel": 26},
             }
         ],
@@ -80,6 +81,8 @@ def test_merge_garmin_health_payloads() -> None:
     assert d1["resting_hr"] == 47.0
     assert d1["steps"] == 10420
     assert d1["step_goal"] == 12000
+    assert d1["moderate_intensity_mins"] == 6
+    assert d1["vigorous_intensity_mins"] == 58
     assert d1["stress"] == 26
     assert d1["sp_o2"] == 97.5
     assert d1["respiration"] == 14.1

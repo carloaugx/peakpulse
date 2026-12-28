@@ -35,6 +35,8 @@ _HEALTH_METRIC_KEYS = (
     "weight",
     "steps",
     "step_goal",
+    "moderate_intensity_mins",
+    "vigorous_intensity_mins",
     "sp_o2",
     "respiration",
     "vo2_max",
@@ -223,6 +225,14 @@ def merge_garmin_health_payloads(
         step_goal = _to_int(steps_obj.get("goal") or item.get("dailyStepGoal") or item.get("stepGoal"))
         if step_goal is not None and step_goal > 0:
             rec["step_goal"] = step_goal
+
+        im_obj = item.get("intensityMinutes") if isinstance(item.get("intensityMinutes"), dict) else {}
+        mod_mins = _to_int(im_obj.get("moderate") if im_obj else item.get("moderateIntensityMinutes"))
+        if mod_mins is not None and mod_mins >= 0:
+            rec["moderate_intensity_mins"] = mod_mins
+        vig_mins = _to_int(im_obj.get("vigorous") if im_obj else item.get("vigorousIntensityMinutes"))
+        if vig_mins is not None and vig_mins >= 0:
+            rec["vigorous_intensity_mins"] = vig_mins
 
         stress_obj = item.get("stress") if isinstance(item.get("stress"), dict) else {}
         stress = _to_int(

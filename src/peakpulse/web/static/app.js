@@ -1049,7 +1049,7 @@ async function apiDelete(url) {
 
 const VIEW_META = {
   overview: ["Overview", "Training volume, consistency, and trends"],
-  monthly: ["Monthly", "Current month progress vs previous month & last year"],
+  monthly: ["Training", "Monthly progress vs previous month & last year"],
   places: ["Places & Heatmap", "Explore every route, hotspot, and region you have visited"],
   activities: ["Activities", "Browse all sessions, GPS routes, and per-second telemetry"],
   photos: ["Photos", "Local gallery of your Strava activity photos"],
@@ -1243,8 +1243,7 @@ function renderOverviewCharts(data) {
         type: "line",
         yAxisIndex: 1,
         smooth: true,
-        symbol: "circle",
-        symbolSize: 5,
+        showSymbol: false,
         data: data.monthly.map((m) => Math.round(convElev(m.elevation_m))),
         itemStyle: { color: c.cyan },
         lineStyle: { width: 2.2, color: c.cyan },
@@ -1339,28 +1338,68 @@ function renderOverviewCharts(data) {
   }
   const sportsChart = getChart("chart-sports");
   const palette = [c.orange, c.cyan, "#6366f1", "#10b981", "#f59e0b", "#ec4899"];
-  sportsChart.setOption({
-    tooltip: {
-      trigger: "item",
-      backgroundColor: c.tooltipBg,
-      borderColor: c.grid,
-      borderWidth: 1,
-      textStyle: { color: c.text, fontSize: 12.5 },
-      formatter: "{b}: {c} ({d}%)",
-    },
-    legend: { bottom: 0, textStyle: { color: c.muted } },
-    color: palette,
-    series: [
-      {
-        type: "pie",
-        radius: ["48%", "74%"],
-        center: ["50%", "44%"],
-        itemStyle: { borderRadius: 6, borderColor: c.surface, borderWidth: 2 },
-        label: { color: c.text, formatter: "{b}\n{c}" },
-        data: data.sport_breakdown.map((s) => ({ name: s.sport, value: s.count })),
+  const sportItems = (data.sport_breakdown || []).map((s) => ({ name: s.sport, value: s.count }));
+  const totalSportsCount = sportItems.reduce((acc, s) => acc + s.value, 0);
+  const sportMap = Object.fromEntries(sportItems.map((s) => [s.name, s.value]));
+  sportsChart.setOption(
+    {
+      tooltip: {
+        trigger: "item",
+        backgroundColor: c.tooltipBg,
+        borderColor: c.grid,
+        borderWidth: 1,
+        textStyle: { color: c.text, fontSize: 12.5 },
+        formatter: "{b}: {c} ({d}%)",
       },
-    ],
-  });
+      title: {
+        text: fmtNumber(totalSportsCount),
+        subtext: totalSportsCount === 1 ? "activity" : "activities",
+        left: "31.5%",
+        top: "42%",
+        textAlign: "center",
+        itemGap: 2,
+        textStyle: { color: c.text, fontSize: 20, fontWeight: 700 },
+        subtextStyle: { color: c.muted, fontSize: 11.5 },
+      },
+      legend: {
+        type: "scroll",
+        orient: "vertical",
+        left: "56%",
+        top: "middle",
+        itemWidth: 11,
+        itemHeight: 11,
+        itemGap: 12,
+        icon: "roundRect",
+        formatter: (name) => {
+          const val = sportMap[name] ?? 0;
+          const pct = totalSportsCount ? ((val / totalSportsCount) * 100).toFixed(1) : "0.0";
+          return `{name|${name}}{val|${fmtNumber(val)}}{pct|${pct}%}`;
+        },
+        textStyle: {
+          rich: {
+            name: { color: c.text, fontSize: 12.5, fontWeight: 500, width: 92 },
+            val: { color: c.text, fontSize: 12.5, fontWeight: 600, align: "right", width: 46 },
+            pct: { color: c.muted, fontSize: 11.5, align: "right", width: 46 },
+          },
+        },
+      },
+      color: palette,
+      series: [
+        {
+          type: "pie",
+          radius: ["56%", "82%"],
+          center: ["32%", "50%"],
+          minAngle: 5,
+          itemStyle: { borderRadius: 6, borderColor: c.surface, borderWidth: 2 },
+          label: { show: false },
+          labelLine: { show: false },
+          emphasis: { scale: true, scaleSize: 5 },
+          data: sportItems,
+        },
+      ],
+    },
+    true,
+  );
 
   // 5. Annual Relative Effort (Monthly Load + 3-Month Trend)
   const re = data.relative_effort || { year: hmYear, total_effort: 0, source: "", months: [] };
@@ -1398,8 +1437,8 @@ function renderOverviewCharts(data) {
         name: "3-Month Trend",
         type: "line",
         smooth: true,
+        showSymbol: false,
         connectNulls: true,
-        symbolSize: 6,
         data: (re.months || []).map((m) => m.rolling_3m),
         itemStyle: { color: c.cyan },
         lineStyle: { width: 2.4, color: c.cyan },
@@ -1653,7 +1692,7 @@ function renderMonthlyCharts(data) {
   cumChart.clear();
   cumChart.setOption({
     tooltip: axisTooltip(c),
-    legend: { top: 0, textStyle: { color: c.muted } },
+    legend: { top: 0, textStyle: { color: c.muted }, lineStyle: { type: "solid" } },
     grid: { left: 48, right: 20, top: 36, bottom: 28 },
     xAxis: {
       type: "category",
@@ -1711,7 +1750,7 @@ function renderMonthlyCharts(data) {
         type: "line",
         yAxisIndex: 1,
         smooth: true,
-        symbolSize: 4,
+        showSymbol: false,
         data: data.daily.map((d) => Math.round(convElev(d.elevation_m))),
         itemStyle: { color: c.cyan },
         lineStyle: { color: c.cyan, width: 2 },
@@ -1756,7 +1795,7 @@ function renderMonthlyCharts(data) {
         name: `Avg Speed (${su})`,
         type: "line",
         smooth: true,
-        symbolSize: 6,
+        showSymbol: false,
         data: chronological.map((s) => (s.speed_kmh != null ? Number(convSpeedKmh(s.speed_kmh).toFixed(2)) : null)),
         itemStyle: { color: c.orange },
         lineStyle: { color: c.orange, width: 2 },
@@ -1766,7 +1805,7 @@ function renderMonthlyCharts(data) {
         type: "line",
         yAxisIndex: 1,
         smooth: true,
-        symbolSize: 6,
+        showSymbol: false,
         data: chronological.map((s) => s.average_heartrate),
         itemStyle: { color: c.cyan },
         lineStyle: { color: c.cyan, width: 2 },
@@ -2809,7 +2848,7 @@ function renderTelemetryChart(streams, record) {
   chart.clear();
   chart.setOption({
     tooltip: axisTooltip(c),
-    legend: { top: 0, type: "scroll", textStyle: { color: c.muted } },
+    legend: { top: 0, type: "scroll", textStyle: { color: c.muted }, lineStyle: { type: "solid" } },
     grid: { left: 50, right: 54, top: 42, bottom: 32 },
     dataZoom: [{ type: "inside", xAxisIndex: 0 }],
     xAxis: {
@@ -3245,6 +3284,7 @@ function renderHealthCharts(data) {
         smooth: true,
         showSymbol: false,
         lineStyle: { color: c.cyan, width: 2.5 },
+        itemStyle: { color: c.cyan },
       },
       {
         name: "Resting HR (bpm)",
@@ -3255,6 +3295,7 @@ function renderHealthCharts(data) {
         showSymbol: false,
         connectNulls: true,
         lineStyle: { color: c.orange, width: 2 },
+        itemStyle: { color: c.orange },
       },
     ],
   }, true);
@@ -3315,8 +3356,8 @@ function renderHealthCharts(data) {
       smooth: true,
       showSymbol: false,
       connectNulls: true,
-      lineStyle: { color: c.green, width: 2.2 },
-      itemStyle: { color: c.green },
+      lineStyle: { color: c.orange, width: 2.2 },
+      itemStyle: { color: c.orange },
     });
   }
   chSleep.setOption({
@@ -3398,20 +3439,45 @@ function renderHealthCharts(data) {
     }, true);
   }
 
-  // 4. VO2 Max Trend (same row as Daily Steps & Goal)
+  // 4. VO2 Max & Intensity Minutes (same row as Daily Steps & Goal)
   const hasVo2 = (s.vo2_max || []).some((v) => v !== null);
   const hasVo2Cyc = (s.vo2_max_cycling || []).some((v) => v !== null);
+  const hasVigMins = (s.vigorous_intensity_mins || []).some((v) => v !== null && v > 0);
+  const hasModMins = (s.moderate_intensity_mins || []).some((v) => v !== null && v > 0);
+  const hasIntensityMins = hasVigMins || hasModMins;
   const chVo2 = getChart("chart-health-vo2");
   if (chVo2) {
     const vo2Series = [];
+    if (hasIntensityMins) {
+      vo2Series.push(
+        {
+          name: "Vigorous (min)",
+          type: "bar",
+          stack: "intensity",
+          yAxisIndex: 1,
+          data: s.vigorous_intensity_mins,
+          barMaxWidth: 22,
+          itemStyle: { color: c.dark ? "#0284c7" : "#0369a1", opacity: 0.85 },
+        },
+        {
+          name: "Moderate (min)",
+          type: "bar",
+          stack: "intensity",
+          yAxisIndex: 1,
+          data: s.moderate_intensity_mins,
+          barMaxWidth: 22,
+          itemStyle: { color: c.cyan, opacity: 0.36, borderRadius: [4, 4, 0, 0] },
+        }
+      );
+    }
     if (hasVo2) {
       vo2Series.push({
         name: "VO2 Max",
         type: "line",
+        yAxisIndex: 0,
         data: s.vo2_max,
         smooth: true,
-        showSymbol: true,
-        symbolSize: 5,
+        showSymbol: false,
         connectNulls: true,
         lineStyle: { color: c.orange, width: 2.5 },
         itemStyle: { color: c.orange },
@@ -3421,26 +3487,17 @@ function renderHealthCharts(data) {
       vo2Series.push({
         name: "VO2 Max (Cycling)",
         type: "line",
+        yAxisIndex: 0,
         data: s.vo2_max_cycling,
         smooth: true,
-        showSymbol: true,
-        symbolSize: 5,
+        showSymbol: false,
         connectNulls: true,
         lineStyle: { color: c.cyan, width: 2.2 },
         itemStyle: { color: c.cyan },
       });
     }
-    chVo2.setOption({
-      tooltip: axisTooltip(c),
-      legend: { top: 0, textStyle: { color: c.muted, fontSize: 12 } },
-      grid: { left: 48, right: 24, top: 38, bottom: 28 },
-      xAxis: {
-        type: "category",
-        data: dates,
-        axisLabel: { color: c.muted, fontSize: 11 },
-        axisLine: { lineStyle: { color: c.grid } },
-      },
-      yAxis: {
+    const vo2YAxes = [
+      {
         type: "value",
         name: "ml/kg/min",
         scale: true,
@@ -3448,6 +3505,28 @@ function renderHealthCharts(data) {
         axisLabel: { color: c.muted, fontSize: 11 },
         splitLine: { lineStyle: { color: c.grid } },
       },
+    ];
+    if (hasIntensityMins) {
+      vo2YAxes.push({
+        type: "value",
+        name: "Minutes",
+        min: 0,
+        nameTextStyle: { color: c.muted, fontSize: 11 },
+        axisLabel: { color: c.muted, fontSize: 11 },
+        splitLine: { show: false },
+      });
+    }
+    chVo2.setOption({
+      tooltip: axisTooltip(c),
+      legend: { top: 0, textStyle: { color: c.muted, fontSize: 12 } },
+      grid: { left: 48, right: hasIntensityMins ? 48 : 24, top: 38, bottom: 28 },
+      xAxis: {
+        type: "category",
+        data: dates,
+        axisLabel: { color: c.muted, fontSize: 11 },
+        axisLine: { lineStyle: { color: c.grid } },
+      },
+      yAxis: vo2YAxes,
       series: vo2Series,
     }, true);
   }
@@ -3478,7 +3557,7 @@ function renderHealthCharts(data) {
     }
     chSteps.setOption({
       tooltip: axisTooltip(c),
-      legend: { top: 0, textStyle: { color: c.muted, fontSize: 12 } },
+      legend: { top: 0, textStyle: { color: c.muted, fontSize: 12 }, lineStyle: { type: "solid" } },
       grid: { left: 54, right: 24, top: 38, bottom: 28 },
       xAxis: {
         type: "category",
