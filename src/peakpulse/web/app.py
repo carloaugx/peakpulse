@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -31,6 +31,7 @@ from peakpulse.coach import (
     generate_coach_insight,
     list_providers,
     normalize_local_ai_base_url,
+    stream_coach_chat,
 )
 from peakpulse.config import Settings, load_settings
 from peakpulse.garmin_client import GarminAPIError, GarminPersonalClient
@@ -236,6 +237,18 @@ class GenerateInsightRequest(BaseModel):
     goal: Optional[str] = Field(default=None, max_length=600)
 
 
+class CoachChatStreamRequest(BaseModel):
+    scope: Literal["training", "health", "activity"]
+    message: str = Field(min_length=1, max_length=2000)
+    provider: Literal["gemini", "openai", "anthropic", "local"]
+    model: Optional[str] = Field(default=None, max_length=160)
+    language: Literal["it", "en"] = "it"
+    sport: Optional[str] = Field(default=None, max_length=80)
+    days: Optional[int] = Field(default=None, ge=0, le=3650)
+    month: Optional[str] = Field(default=None, max_length=7)
+    activity_id: Optional[int] = Field(default=None, ge=1)
+
+
 _NON_COMUNE_RE = re.compile(
     r"^(?:"
     r"unione\b|"
@@ -386,6 +399,10 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
     # Merge any secrets stored in the encrypted store on startup (preserving explicit base_settings fallback)
     _reload_settings_from_store()
     resolved_settings = _current_settings()
+
+    # Start each app launch with fresh Ask Coach sessions so conversations always reflect current data
+    with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as _init_storage:
+        _init_storage.clear_all_coach_chat_messages()
 
     def _get_app_settings(storage: Storage) -> dict[str, Any]:
         auto_sync = storage.get_sync_state("auto_sync_on_startup") != "false"
@@ -712,6 +729,123 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
         if not deleted:
             raise HTTPException(status_code=404, detail="Insight not found")
         return {"ok": True, "deleted_id": insight_id}
+
+    @app.get("/api/coach/chat")
+    def api_coach_chat_get(
+        scope: Literal["training", "health", "activity"] = Query(...),
+        sport: Optional[str] = Query(default=None),
+        days: Optional[int] = Query(default=None, ge=0, le=3650),
+        month: Optional[str] = Query(default=None, max_length=7),
+        activity_id: Optional[int] = Query(default=None, ge=1),
+    ) -> dict[str, Any]:
+        with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
+            try:
+                chat_ctx = storage.get_coach_chat_context(
+                    scope=scope,
+                    sport=sport,
+                    days=days,
+                    month=month,
+                    activity_id=activity_id,
+                )
+            except LookupError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            messages = storage.list_coach_chat_messages(chat_ctx["context_key"])
+        return {
+            "scope": chat_ctx["scope"],
+            "context_key": chat_ctx["context_key"],
+            "context_badge": chat_ctx["context_badge"],
+            "max_days_cap": chat_ctx.get("max_days_cap", 365),
+            "providers": list_providers(_current_settings(), fetch_live=True),
+            "messages": messages,
+        }
+
+    @app.delete("/api/coach/chat")
+    def api_coach_chat_clear(
+        scope: Literal["training", "health", "activity"] = Query(...),
+        sport: Optional[str] = Query(default=None),
+        activity_id: Optional[int] = Query(default=None, ge=1),
+    ) -> dict[str, Any]:
+        with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
+            if scope == "training":
+                norm_sport = storage._normalize_insight_sport(sport)
+                context_key = f"training:{norm_sport}"
+            elif scope == "health":
+                context_key = "health"
+            else:
+                if activity_id is None:
+                    raise HTTPException(status_code=400, detail="activity_id is required for activity scope")
+                context_key = f"activity:{int(activity_id)}"
+            deleted = storage.clear_coach_chat_messages(context_key)
+        return {"ok": True, "context_key": context_key, "deleted": deleted}
+
+    @app.post("/api/coach/chat/stream")
+    def api_coach_chat_stream(req: CoachChatStreamRequest) -> StreamingResponse:
+        cleaned_msg = req.message.strip()
+        if not cleaned_msg:
+            raise HTTPException(status_code=400, detail="Message cannot be empty.")
+
+        with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
+            try:
+                chat_ctx = storage.get_coach_chat_context(
+                    scope=req.scope,
+                    sport=req.sport,
+                    days=req.days,
+                    month=req.month,
+                    activity_id=req.activity_id,
+                )
+            except LookupError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+            app_settings = _get_app_settings(storage)
+            context_key = chat_ctx["context_key"]
+            user_saved = storage.append_coach_chat_message(context_key, "user", cleaned_msg)
+            history = storage.list_coach_chat_messages(context_key, limit=12)
+
+        timeout_sec = float(
+            app_settings["ai_local_timeout_sec"]
+            if req.provider == "local"
+            else app_settings["ai_cloud_timeout_sec"]
+        )
+        cur_settings = _current_settings()
+
+        def _event_gen():
+            yield f"data: {json.dumps({'type': 'user', 'message': user_saved}, ensure_ascii=False)}\n\n"
+            try:
+                for ev in stream_coach_chat(
+                    settings=cur_settings,
+                    chat_context=chat_ctx,
+                    messages=history,
+                    provider=req.provider,
+                    model=req.model,
+                    language=req.language,
+                    timeout_seconds=timeout_sec,
+                ):
+                    if ev["type"] == "delta":
+                        yield f"data: {json.dumps({'type': 'delta', 'text': ev['text']}, ensure_ascii=False)}\n\n"
+                    elif ev["type"] == "done":
+                        with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as st:
+                            assistant_saved = st.append_coach_chat_message(
+                                context_key,
+                                "assistant",
+                                ev["text"],
+                                provider=ev["provider"],
+                                model=ev["model"],
+                            )
+                        yield f"data: {json.dumps({'type': 'done', 'message': assistant_saved}, ensure_ascii=False)}\n\n"
+            except CoachError as exc:
+                yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)}, ensure_ascii=False)}\n\n"
+            except Exception as exc:
+                yield f"data: {json.dumps({'type': 'error', 'detail': f'Coach chat error: {exc}'}, ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(
+            _event_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.get("/api/monthly")
     def api_monthly(
@@ -1192,6 +1326,75 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
     def api_sync_stop() -> dict[str, Any]:
         ok, message = sync_manager.stop_sync()
         if not ok:
+            raise HTTPException(status_code=409, detail=message)
+        return {"ok": True, "message": message, "sync": sync_manager.get_snapshot()}
+
+    @app.post("/api/import/strava-zip")
+    async def api_import_strava_zip(
+        request: Request,
+        filename: str = Query(default="strava-export.zip", max_length=255),
+        overwrite: bool = Query(default=False),
+        import_photos: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        """Accept a streamed Strava Bulk Export ZIP upload and import it in the background."""
+        snap = sync_manager.get_snapshot()
+        if snap.get("running"):
+            raise HTTPException(status_code=409, detail="A sync or import job is already running.")
+
+        safe_name = Path(filename).name or "strava-export.zip"
+        if not safe_name.lower().endswith(".zip"):
+            raise HTTPException(status_code=400, detail="Please upload a Strava export .zip archive.")
+
+        max_upload_bytes = 4 * 1024 * 1024 * 1024  # 4 GB safety cap
+        import_dir = resolved_settings.data_dir / ".imports"
+        import_dir.mkdir(parents=True, exist_ok=True)
+        tmp_zip = import_dir / f"strava_import_{secrets.token_hex(8)}.zip"
+
+        total_bytes = 0
+        header_buf = bytearray()
+        try:
+            with tmp_zip.open("wb") as out:
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    if len(header_buf) < 4:
+                        header_buf.extend(chunk[: 4 - len(header_buf)])
+                        if len(header_buf) >= 4 and bytes(header_buf[:4]) not in (
+                            b"PK\x03\x04",
+                            b"PK\x05\x06",
+                            b"PK\x07\x08",
+                        ):
+                            raise HTTPException(
+                                status_code=400,
+                                detail="Uploaded file is not a valid ZIP archive.",
+                            )
+                    total_bytes += len(chunk)
+                    if total_bytes > max_upload_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail="ZIP archive exceeds the 4 GB upload limit.",
+                        )
+                    out.write(chunk)
+        except HTTPException:
+            tmp_zip.unlink(missing_ok=True)
+            raise
+        except Exception as exc:
+            tmp_zip.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail=f"Upload failed: {exc}") from exc
+
+        if total_bytes < 22:
+            tmp_zip.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="Uploaded file is empty or not a valid ZIP archive.")
+
+        ok, message = sync_manager.start_strava_import(
+            tmp_zip,
+            display_name=safe_name,
+            overwrite=overwrite,
+            import_photos=import_photos,
+            cleanup_zip=True,
+        )
+        if not ok:
+            tmp_zip.unlink(missing_ok=True)
             raise HTTPException(status_code=409, detail=message)
         return {"ok": True, "message": message, "sync": sync_manager.get_snapshot()}
 

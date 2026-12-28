@@ -163,6 +163,17 @@
           <select id="filter-sport" aria-label="Filter by sport" style="display:none;">
             <option value="All">All Sports</option>
           </select>
+          <button
+            type="button"
+            id="btn-ask-coach"
+            class="btn btn-primary btn-sm ask-coach-btn hidden"
+            title="Chat with AI Coach about the current view"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="15" height="15" aria-hidden="true">
+              <path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8L12 2z" />
+            </svg>
+            <span>Ask Coach</span>
+          </button>
         </div>
       </header>
 
@@ -661,6 +672,52 @@
           </div>
         </div>
 
+        <!-- Offline Strava Bulk Export Import -->
+        <div id="strava-import-card" class="card">
+          <div class="card-header">
+            <div class="import-header-left">
+              <h2>Import Strava Export (.zip)</h2>
+              <span class="badge badge-ok">Offline · No Subscription Needed</span>
+            </div>
+            <span class="card-hint">FIT / GPX / TCX streams, laps, splits, gear &amp; photos</span>
+          </div>
+
+          <p class="muted import-desc">
+            Bootstrap years of history in minutes without API rate limits — or use PeakPulse completely offline without a paid Strava subscription.
+            Request your archive on Strava (<strong>Settings → My Account → Download or Delete Your Account</strong>) and drop the <code>.zip</code> file here.
+          </p>
+
+          <div id="import-dropzone" class="import-dropzone" tabindex="0" role="button" aria-label="Select Strava export ZIP file">
+            <input type="file" id="import-zip-input" accept=".zip,application/zip" class="hidden" />
+            <div class="import-dropzone-content">
+              <div class="import-dropzone-title" id="import-dropzone-title">
+                Drop your Strava <code>export_*.zip</code> here, or click to browse
+              </div>
+              <div class="import-dropzone-sub muted" id="import-dropzone-sub">
+                Supports <code>activities.csv</code> with <code>.fit.gz</code>, <code>.gpx</code>, <code>.tcx</code> telemetry and <code>media/</code> photos
+              </div>
+            </div>
+          </div>
+
+          <div class="import-controls-row">
+            <div class="import-options">
+              <label class="checkbox-label">
+                <input type="checkbox" id="opt-import-photos" />
+                <span>Import activity photos (<code>media/</code>)</span>
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="opt-import-overwrite" />
+                <span>Overwrite existing activities</span>
+              </label>
+            </div>
+            <div class="import-actions">
+              <button type="button" id="btn-import-choose" class="btn btn-secondary">Choose .zip</button>
+              <button type="button" id="btn-import-start" class="btn btn-primary" disabled>Import Archive</button>
+            </div>
+          </div>
+          <div id="import-status-msg" class="int-msg hidden"></div>
+        </div>
+
         <!-- Live Logs -->
         <div class="card">
           <div class="card-header">
@@ -753,8 +810,11 @@
               </label>
             </div>
             <div class="insight-control-actions">
-              <button type="button" id="btn-insight-generate" class="btn btn-primary">
-                Generate Coach Insight
+              <button type="button" id="btn-insight-generate" class="btn btn-primary ask-coach-btn">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="15" height="15" aria-hidden="true">
+                  <path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8L12 2z" />
+                </svg>
+                <span id="btn-insight-generate-label">Generate Coach Insight</span>
               </button>
             </div>
           </div>
@@ -1045,6 +1105,8 @@
               <div id="int-strava-body" class="int-collapse-body hidden">
                 <div class="setting-desc">
                   Create a personal app on Strava API Settings with Authorization Callback Domain set to <code>localhost</code>.
+                  <br />
+                  <span class="muted">No Strava subscription? Import your history offline from <strong>Sync &amp; API → Import Strava Export (.zip)</strong>.</span>
                 </div>
 
                 <div class="integrations-grid">
@@ -1416,6 +1478,48 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=106"></script>
+  <!-- AI Coach Chat Slide-over Drawer -->
+  <div id="coach-drawer-backdrop" class="coach-drawer-backdrop hidden" aria-hidden="true"></div>
+  <aside id="coach-drawer" class="coach-drawer hidden" role="dialog" aria-modal="false" aria-label="Ask AI Coach">
+    <div class="coach-drawer-header">
+      <div class="coach-drawer-title-wrap">
+        <div class="coach-drawer-title-row">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" class="accent-orange" aria-hidden="true">
+            <path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8L12 2z" />
+          </svg>
+          <h3>Ask Coach</h3>
+        </div>
+        <span id="coach-drawer-context-badge" class="badge badge-cyan">Training</span>
+      </div>
+      <div class="coach-drawer-header-actions">
+        <button type="button" id="btn-coach-chat-clear" class="btn btn-secondary btn-sm" title="Start a new conversation">
+          New Chat
+        </button>
+        <button type="button" id="btn-coach-drawer-close" class="coach-drawer-close" aria-label="Close coach chat">&times;</button>
+      </div>
+    </div>
+
+    <div class="coach-drawer-model-bar">
+      <select id="coach-chat-provider" aria-label="Coach chat AI provider"></select>
+      <select id="coach-chat-model" aria-label="Coach chat AI model"></select>
+    </div>
+
+    <div id="coach-chat-messages" class="coach-chat-messages"></div>
+    <div id="coach-chat-error" class="insight-error coach-chat-error hidden"></div>
+
+    <form id="coach-chat-form" class="coach-chat-input-bar">
+      <textarea
+        id="coach-chat-input"
+        rows="1"
+        maxlength="2000"
+        placeholder="Ask your coach about this data..."
+      ></textarea>
+      <button type="submit" id="btn-coach-chat-send" class="btn btn-primary btn-sm">
+        Send
+      </button>
+    </form>
+  </aside>
+
+  <script src="/static/app.js?v=107"></script>
 </body>
 </html>

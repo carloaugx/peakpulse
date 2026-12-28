@@ -26,6 +26,11 @@
   </developer>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.1.0" date="2026-12-28">
+      <description>
+        <p>Interactive Ask Coach streaming chat drawer across Training, Health, and single Activity views (strictly capped at 365 days with cross-context training/health overviews and persistent SQLite history), offline Strava Bulk Export (.zip) importer with FIT/GPX/TCX telemetry parsing (no Strava subscription required), and improved Activity detail scroll &amp; back navigation.</p>
+      </description>
+    </release>
     <release version="1.0.1" date="2026-12-28">
       <description>
         <p>UI and chart polish: renamed Monthly to Training, reorganized sidebar (Training, Health, Insights) with slimmer width and distinct icons, unified line-chart styling and legends across Training/Health/Overview, added VO2 Max &amp; Intensity Minutes combined chart, orange Sleep Score curve, and redesigned Sport Distribution donut with vertical breakdown legend.</p>

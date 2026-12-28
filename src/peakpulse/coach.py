@@ -6,7 +6,7 @@ import re
 import time
 import urllib.parse
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterator
 
 import httpx
 
@@ -1192,3 +1192,469 @@ def generate_coach_insight(
         input_tokens=int(in_tok) if in_tok is not None else None,
         output_tokens=int(out_tok) if out_tok is not None else None,
     )
+
+
+# ---------- Interactive Streaming AI Coach Chat ----------
+
+
+def build_chat_prompt_payload(chat_context: dict[str, Any]) -> dict[str, Any]:
+    """Convert Storage.get_coach_chat_context() into a compact LLM-ready payload (<= 365d)."""
+    scope = chat_context["scope"]
+
+    if scope == "training":
+        payload = build_prompt_payload(chat_context["training"], chat_context.get("goal"))
+        if chat_context.get("viewed_month"):
+            payload["viewed_month"] = chat_context["viewed_month"]
+        if chat_context.get("health_overview"):
+            payload["health_overview"] = chat_context["health_overview"]
+        return payload
+
+    if scope == "health":
+        out: dict[str, Any] = {
+            "scope": "health",
+            "window_days": chat_context.get("window_days", 30),
+            "max_days_cap": 365,
+            "athlete_goal_or_focus": (chat_context.get("goal") or "").strip() or None,
+            "health_data": chat_context.get("health"),
+            "training_overview": chat_context.get("training_overview"),
+        }
+        return out
+
+    if scope == "activity":
+        act = chat_context["activity"]
+        sport = str(act.get("sport") or act.get("sport_type") or act.get("type") or "Workout")
+        act_summary: dict[str, Any] = {
+            "id": act.get("id"),
+            "date": str(act.get("start_date_local") or act.get("start_date") or "")[:16],
+            "name": act.get("name"),
+            "sport": sport,
+            "distance_km": round(float(act.get("distance") or 0.0) / 1000.0, 2),
+            "duration": _fmt_duration(act.get("moving_time")),
+            "elapsed_duration": _fmt_duration(act.get("elapsed_time")),
+            "elevation_m": round(float(act.get("total_elevation_gain") or 0.0)),
+        }
+        pace = _fmt_speed(act.get("average_speed"), sport)
+        if pace:
+            act_summary["avg_pace_or_speed"] = pace
+        max_pace = _fmt_speed(act.get("max_speed"), sport)
+        if max_pace:
+            act_summary["max_pace_or_speed"] = max_pace
+        if act.get("average_heartrate"):
+            act_summary["avg_hr_bpm"] = round(float(act["average_heartrate"]), 1)
+        if act.get("max_heartrate"):
+            act_summary["max_hr_bpm"] = round(float(act["max_heartrate"]))
+        if act.get("average_cadence"):
+            act_summary["avg_cadence"] = round(float(act["average_cadence"]), 1)
+        if act.get("average_watts"):
+            act_summary["avg_watts"] = round(float(act["average_watts"]), 1)
+        if act.get("weighted_average_watts"):
+            act_summary["weighted_watts"] = round(float(act["weighted_average_watts"]), 1)
+        if act.get("suffer_score"):
+            act_summary["suffer_score"] = round(float(act["suffer_score"]), 1)
+        if act.get("workout_type") in (1, 11):
+            act_summary["is_race"] = True
+        if act.get("description"):
+            act_summary["notes"] = str(act["description"]).strip()[:500]
+        if act.get("gear_name"):
+            act_summary["gear"] = act["gear_name"]
+
+        laps = act.get("laps") or []
+        if laps:
+            compact_laps: list[str] = []
+            for lp in laps[:30]:
+                dist_km = round(float(lp.get("distance") or 0.0) / 1000.0, 2)
+                lp_pace = _fmt_speed(lp.get("average_speed"), sport)
+                parts = [f"L{lp.get('lap_index') or len(compact_laps)+1}:{dist_km}km"]
+                if lp_pace:
+                    parts.append(f"@{lp_pace}")
+                if lp.get("average_heartrate"):
+                    parts.append(f"HR{round(float(lp['average_heartrate']))}")
+                if lp.get("average_watts"):
+                    parts.append(f"{round(float(lp['average_watts']))}W")
+                compact_laps.append(" ".join(parts))
+            act_summary["laps"] = compact_laps
+
+        splits = act.get("splits_metric") or []
+        if splits:
+            compact_splits: list[str] = []
+            for sp in splits[:42]:
+                sp_pace = _fmt_speed(sp.get("average_speed"), sport)
+                parts = [f"km{sp.get('split') or len(compact_splits)+1}"]
+                if sp_pace:
+                    parts.append(sp_pace)
+                if sp.get("average_heartrate"):
+                    parts.append(f"HR{round(float(sp['average_heartrate']))}")
+                if sp.get("elevation_difference") is not None:
+                    elev_d = round(float(sp["elevation_difference"]))
+                    if elev_d != 0:
+                        parts.append(f"{elev_d:+}m")
+                compact_splits.append(" ".join(parts))
+            act_summary["splits_km"] = compact_splits
+
+        return {
+            "scope": "activity",
+            "athlete_goal_or_focus": (chat_context.get("goal") or "").strip() or None,
+            "activity": act_summary,
+            "health_around_activity": chat_context.get("health_overview"),
+            "prior_training_7d": chat_context.get("prior_training_7d"),
+            "prior_training_30d": chat_context.get("prior_training_30d"),
+        }
+
+    raise CoachError(f"Unsupported chat scope: {scope}", status_code=400)
+
+
+def _build_chat_system_prompt(scope: str, language: str, payload: dict[str, Any]) -> str:
+    lang_name = "Italian" if language == "it" else "English"
+    if scope == "health":
+        role_desc = (
+            "You are an experienced endurance sports & recovery coach chatting with an athlete "
+            "about their Garmin Health / recovery metrics (HRV, resting HR, sleep, readiness/Body Battery, "
+            "stress, VO2max, steps) alongside an overview of their recent training load (strictly max 365 days)."
+        )
+    elif scope == "activity":
+        role_desc = (
+            "You are an experienced endurance sports coach chatting with an athlete about ONE specific "
+            "workout (including its laps, km splits, pacing, heart rate, elevation, power, and notes), "
+            "contextualized with their health/recovery state around that day and recent 7d/30d training load."
+        )
+    else:
+        role_desc = (
+            "You are an experienced endurance sports coach chatting with an athlete about their "
+            "training progress (last 7d, 30d, and max 365d) alongside an overview of their health and recovery state."
+        )
+
+    return (
+        f"{role_desc}\n"
+        f"Always respond strictly in {lang_name}.\n"
+        "Guidelines:\n"
+        "- Be direct, practical, supportive, and grounded strictly in the provided JSON data.\n"
+        "- Do not invent numbers that are not in the data; if health or metric data is absent, state it briefly without guessing.\n"
+        "- Keep answers concise and scannable for a side chat panel (short paragraphs and bullet points using clean Markdown, no raw JSON).\n"
+        "- You are not a medical doctor; for persistent pain, injury, or medical red flags advise consulting a healthcare professional.\n\n"
+        "ATHLETE DATA CONTEXT (max 365 days):\n"
+        + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    )
+
+
+def _stream_gemini_chat(
+    client: httpx.Client,
+    api_key: str,
+    model: str,
+    system_prompt: str,
+    messages: list[dict[str, str]],
+) -> Iterator[str]:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent"
+    contents = [
+        {
+            "role": "model" if m["role"] == "assistant" else "user",
+            "parts": [{"text": m["content"]}],
+        }
+        for m in messages
+    ]
+    with client.stream(
+        "POST",
+        url,
+        params={"alt": "sse"},
+        headers={
+            "x-goog-api-key": api_key,
+            "Content-Type": "application/json",
+        },
+        json={
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": contents,
+            "generationConfig": {"temperature": 0.5},
+        },
+    ) as resp:
+        if resp.status_code >= 400:
+            resp.read()
+            detail = _extract_api_error(resp)
+            raise CoachError(f"Gemini API error ({resp.status_code}): {detail}", status_code=502)
+        for line in resp.iter_lines():
+            if not line or not line.startswith("data:"):
+                continue
+            raw = line[5:].strip()
+            if not raw or raw == "[DONE]":
+                continue
+            try:
+                chunk = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            candidates = chunk.get("candidates") or []
+            if not candidates:
+                continue
+            parts = (candidates[0].get("content") or {}).get("parts") or []
+            for p in parts:
+                if isinstance(p, dict) and p.get("text"):
+                    yield str(p["text"])
+
+
+def _stream_openai_compat_chat(
+    client: httpx.Client,
+    url: str,
+    api_key: str | None,
+    model: str,
+    system_prompt: str,
+    messages: list[dict[str, str]],
+    *,
+    provider_label: str,
+    ollama_fallback_root: str | None = None,
+) -> Iterator[str]:
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if api_key and api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+    full_messages = [{"role": "system", "content": system_prompt}, *messages]
+    payload: dict[str, Any] = {
+        "model": model,
+        "temperature": 0.5,
+        "max_tokens": 1536,
+        "stream": True,
+        "messages": full_messages,
+    }
+
+    fallback_to_ollama = False
+    with client.stream("POST", url, headers=headers, json=payload) as resp:
+        if resp.status_code == 404 and ollama_fallback_root:
+            fallback_to_ollama = True
+        elif resp.status_code >= 400:
+            resp.read()
+            detail = _extract_api_error(resp)
+            raise CoachError(f"{provider_label} API error ({resp.status_code}): {detail}", status_code=502)
+        else:
+            for line in resp.iter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if not raw or raw == "[DONE]":
+                    continue
+                try:
+                    chunk = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                text = delta.get("content")
+                if text:
+                    yield str(text)
+
+    if fallback_to_ollama and ollama_fallback_root:
+        with client.stream(
+            "POST",
+            f"{ollama_fallback_root}/api/chat",
+            headers=headers,
+            json={
+                "model": model,
+                "stream": True,
+                "options": {"temperature": 0.5, "num_predict": 1536},
+                "messages": full_messages,
+            },
+        ) as oresp:
+            if oresp.status_code >= 400:
+                oresp.read()
+                detail = _extract_api_error(oresp)
+                raise CoachError(
+                    f"Local AI (Ollama) API error ({oresp.status_code}): {detail}",
+                    status_code=502,
+                )
+            for line in oresp.iter_lines():
+                if not line:
+                    continue
+                try:
+                    chunk = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                text = (chunk.get("message") or {}).get("content")
+                if text:
+                    yield str(text)
+
+
+def _stream_anthropic_chat(
+    client: httpx.Client,
+    api_key: str,
+    model: str,
+    system_prompt: str,
+    messages: list[dict[str, str]],
+) -> Iterator[str]:
+    with client.stream(
+        "POST",
+        "https://api.anthropic.com/v1/messages",
+        headers={
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": model,
+            "max_tokens": 1536,
+            "temperature": 0.5,
+            "stream": True,
+            "system": system_prompt,
+            "messages": messages,
+        },
+    ) as resp:
+        if resp.status_code >= 400:
+            resp.read()
+            detail = _extract_api_error(resp)
+            raise CoachError(f"Anthropic API error ({resp.status_code}): {detail}", status_code=502)
+        for line in resp.iter_lines():
+            if not line or not line.startswith("data:"):
+                continue
+            raw = line[5:].strip()
+            if not raw:
+                continue
+            try:
+                chunk = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if chunk.get("type") == "content_block_delta":
+                delta = chunk.get("delta") or {}
+                if delta.get("type") == "text_delta" and delta.get("text"):
+                    yield str(delta["text"])
+
+
+def stream_coach_chat(
+    *,
+    settings: Settings,
+    chat_context: dict[str, Any],
+    messages: list[dict[str, str]],
+    provider: str,
+    model: str | None = None,
+    language: str = "it",
+    timeout_seconds: float | None = None,
+    http_client: httpx.Client | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Stream an interactive coaching response across Gemini, OpenAI, Anthropic, or Local AI."""
+    if provider not in PROVIDER_SPECS:
+        raise CoachError(f"Unsupported AI provider: {provider}", status_code=400)
+
+    local_base_url: str | None = None
+    api_key: str | None = None
+
+    if provider == "local":
+        local_base_url = normalize_local_ai_base_url(settings.local_ai_base_url)
+        if not local_base_url:
+            raise CoachError(
+                "Missing LOCAL_AI_BASE_URL. Configure your local AI endpoint in Settings → Integrations.",
+                status_code=400,
+            )
+        api_key = settings.local_ai_api_key
+        resolved_model = (model or "").strip()
+        if not resolved_model:
+            disc = discover_local_models(
+                local_base_url,
+                api_key,
+                http_client=http_client,
+                use_cache=False,
+            )
+            if disc["models"]:
+                resolved_model = disc["models"][0]
+            else:
+                raise CoachError(
+                    disc["error"] or "No local AI model selected or discovered.",
+                    status_code=400,
+                )
+        if not _VALID_LOCAL_MODEL_RE.match(resolved_model):
+            raise CoachError("Invalid local AI model identifier.", status_code=400)
+    else:
+        api_key = get_provider_api_key(settings, provider)
+        if not api_key:
+            env_var = PROVIDER_SPECS[provider]["env_var"]
+            raise CoachError(
+                f"Missing {env_var}. Configure it in Settings → Integrations to use {PROVIDER_SPECS[provider]['label']}.",
+                status_code=400,
+            )
+        resolved_model = (model or "").strip() or PROVIDER_SPECS[provider]["default_model"]
+        if not _VALID_MODEL_RE.match(resolved_model):
+            raise CoachError("Invalid AI model identifier.", status_code=400)
+
+    clean_messages = [
+        {
+            "role": "assistant" if m.get("role") == "assistant" else "user",
+            "content": str(m.get("content") or "").strip(),
+        }
+        for m in messages[-12:]
+        if str(m.get("content") or "").strip()
+    ]
+    if not clean_messages:
+        raise CoachError("Chat message cannot be empty.", status_code=400)
+
+    resolved_lang = "en" if language == "en" else "it"
+    payload = build_chat_prompt_payload(chat_context)
+    system_prompt = _build_chat_system_prompt(chat_context["scope"], resolved_lang, payload)
+
+    owns_client = http_client is None
+    effective_read_timeout = (
+        float(timeout_seconds)
+        if timeout_seconds is not None and timeout_seconds > 0
+        else (600.0 if provider == "local" else 150.0)
+    )
+    timeout = httpx.Timeout(
+        connect=10.0,
+        read=effective_read_timeout,
+        write=30.0,
+        pool=10.0,
+    )
+    client = http_client or httpx.Client(timeout=timeout)
+    collected: list[str] = []
+    try:
+        try:
+            if provider == "gemini":
+                assert api_key is not None
+                gen = _stream_gemini_chat(client, api_key, resolved_model, system_prompt, clean_messages)
+            elif provider == "openai":
+                assert api_key is not None
+                gen = _stream_openai_compat_chat(
+                    client,
+                    "https://api.openai.com/v1/chat/completions",
+                    api_key,
+                    resolved_model,
+                    system_prompt,
+                    clean_messages,
+                    provider_label="OpenAI",
+                )
+            elif provider == "anthropic":
+                assert api_key is not None
+                gen = _stream_anthropic_chat(client, api_key, resolved_model, system_prompt, clean_messages)
+            else:
+                assert local_base_url is not None
+                root_url, v1_url, _ = _local_endpoint_roots(local_base_url)
+                gen = _stream_openai_compat_chat(
+                    client,
+                    f"{v1_url}/chat/completions",
+                    api_key,
+                    resolved_model,
+                    system_prompt,
+                    clean_messages,
+                    provider_label="Local AI",
+                    ollama_fallback_root=root_url,
+                )
+
+            for chunk in gen:
+                collected.append(chunk)
+                yield {"type": "delta", "text": chunk}
+        except httpx.TimeoutException as exc:
+            raise CoachError(
+                f"{PROVIDER_SPECS[provider]['label']} request timed out. Please try again.",
+                status_code=504,
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise CoachError(
+                f"Network error contacting {PROVIDER_SPECS[provider]['label']}: {exc}",
+                status_code=502,
+            ) from exc
+    finally:
+        if owns_client:
+            client.close()
+
+    full_text = "".join(collected).strip()
+    if not full_text:
+        raise CoachError(f"{PROVIDER_SPECS[provider]['label']} returned an empty response.", status_code=502)
+
+    yield {
+        "type": "done",
+        "provider": provider,
+        "model": resolved_model,
+        "text": full_text,
+    }

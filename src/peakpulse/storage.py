@@ -261,6 +261,19 @@ CREATE TABLE IF NOT EXISTS wellness_daily (
 );
 
 CREATE INDEX IF NOT EXISTS idx_wellness_daily_date ON wellness_daily(date);
+
+CREATE TABLE IF NOT EXISTS coach_chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    context_key TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    provider TEXT,
+    model TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_coach_chat_context_id
+    ON coach_chat_messages(context_key, id ASC);
 """
 
 STREAM_SCHEMA = pa.schema(
@@ -3914,3 +3927,411 @@ class Storage:
             "metrics_7d_vs_30d": summary_metrics,
             "recent_7_days": recent_days,
         }
+
+    # ---------- Coach Chat Persistence & 365-Day Context Builders ----------
+
+    def list_coach_chat_messages(
+        self, context_key: str, *, limit: int = 40
+    ) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT id, context_key, role, content, provider, model, created_at
+            FROM coach_chat_messages
+            WHERE context_key = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (context_key, max(1, min(100, int(limit)))),
+        ).fetchall()
+        rows.reverse()
+        return [
+            {
+                "id": int(r["id"]),
+                "context_key": str(r["context_key"]),
+                "role": str(r["role"]),
+                "content": str(r["content"]),
+                "provider": r["provider"],
+                "model": r["model"],
+                "created_at": str(r["created_at"]),
+            }
+            for r in rows
+        ]
+
+    def append_coach_chat_message(
+        self,
+        context_key: str,
+        role: str,
+        content: str,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        now_iso = _utc_now_iso()
+        cur = self.conn.execute(
+            """
+            INSERT INTO coach_chat_messages (context_key, role, content, provider, model, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (context_key, role, content, provider, model, now_iso),
+        )
+        self.conn.commit()
+        return {
+            "id": int(cur.lastrowid),
+            "context_key": context_key,
+            "role": role,
+            "content": content,
+            "provider": provider,
+            "model": model,
+            "created_at": now_iso,
+        }
+
+    def clear_coach_chat_messages(self, context_key: str) -> int:
+        cur = self.conn.execute(
+            "DELETE FROM coach_chat_messages WHERE context_key = ?",
+            (context_key,),
+        )
+        self.conn.commit()
+        return int(cur.rowcount or 0)
+
+    def clear_all_coach_chat_messages(self) -> int:
+        cur = self.conn.execute("DELETE FROM coach_chat_messages")
+        self.conn.commit()
+        return int(cur.rowcount or 0)
+
+    def _get_wellness_range_summary(
+        self,
+        *,
+        days: int = 30,
+        end_date_iso: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Compact wellness summary strictly capped to max 365 days ending at end_date_iso (or latest)."""
+        capped_days = max(1, min(365, int(days)))
+        if end_date_iso:
+            ref_str = end_date_iso[:10]
+        else:
+            ref_str = self.get_latest_wellness_date()
+        if not ref_str:
+            return None
+
+        from datetime import date as _date, timedelta as _timedelta
+
+        try:
+            ref_day = _date.fromisoformat(ref_str)
+        except ValueError:
+            return None
+
+        start_str = (ref_day - _timedelta(days=capped_days - 1)).isoformat()
+        rows = self.conn.execute(
+            """
+            SELECT
+                date, resting_hr, hrv, sleep_secs, sleep_score,
+                readiness, stress, weight, steps, vo2_max, vo2_max_cycling,
+                ctl, atl
+            FROM wellness_daily
+            WHERE date >= ? AND date <= ?
+            ORDER BY date ASC
+            """,
+            (start_str, ref_str),
+        ).fetchall()
+        if not rows:
+            return None
+
+        cutoff_7d = (ref_day - _timedelta(days=6)).isoformat()
+        cutoff_30d = (ref_day - _timedelta(days=29)).isoformat()
+
+        def _agg(col: str, *, scale: float = 1.0, digits: int = 1) -> dict[str, Any] | None:
+            vals_all: list[float] = []
+            vals_7: list[float] = []
+            vals_30: list[float] = []
+            latest_val: float | None = None
+            for r in rows:
+                raw = r[col]
+                if raw is None:
+                    continue
+                v = float(raw) * scale
+                d = str(r["date"])
+                latest_val = v
+                vals_all.append(v)
+                if d >= cutoff_7d:
+                    vals_7.append(v)
+                if d >= cutoff_30d:
+                    vals_30.append(v)
+            if not vals_all:
+                return None
+            out: dict[str, Any] = {
+                "latest": round(latest_val, digits) if latest_val is not None else None,
+                "avg_window": round(sum(vals_all) / len(vals_all), digits),
+            }
+            if vals_7:
+                out["avg_7d"] = round(sum(vals_7) / len(vals_7), digits)
+            if vals_30 and capped_days > 7:
+                out["avg_30d"] = round(sum(vals_30) / len(vals_30), digits)
+            return out
+
+        metrics: dict[str, Any] = {}
+        for key, col, scale, digits in (
+            ("hrv_ms", "hrv", 1.0, 1),
+            ("resting_hr_bpm", "resting_hr", 1.0, 1),
+            ("sleep_hours", "sleep_secs", 1.0 / 3600.0, 2),
+            ("sleep_score", "sleep_score", 1.0, 1),
+            ("readiness", "readiness", 1.0, 1),
+            ("stress", "stress", 1.0, 1),
+            ("steps", "steps", 1.0, 0),
+            ("weight_kg", "weight", 1.0, 1),
+            ("vo2_max", "vo2_max", 1.0, 1),
+            ("vo2_max_cycling", "vo2_max_cycling", 1.0, 1),
+        ):
+            agg = _agg(col, scale=scale, digits=digits)
+            if agg:
+                metrics[key] = agg
+
+        recent_days: list[dict[str, Any]] = []
+        for r in rows[-10:]:
+            item: dict[str, Any] = {"date": str(r["date"])}
+            if r["hrv"] is not None:
+                item["hrv_ms"] = round(float(r["hrv"]), 1)
+            if r["resting_hr"] is not None:
+                item["rhr_bpm"] = round(float(r["resting_hr"]), 1)
+            if r["sleep_secs"] is not None:
+                item["sleep_h"] = round(float(r["sleep_secs"]) / 3600.0, 2)
+            if r["sleep_score"] is not None:
+                item["sleep_score"] = round(float(r["sleep_score"]), 1)
+            if r["readiness"] is not None:
+                item["readiness"] = round(float(r["readiness"]), 1)
+            if r["stress"] is not None:
+                item["stress"] = int(r["stress"])
+            if r["steps"] is not None:
+                item["steps"] = int(r["steps"])
+            if len(item) > 1:
+                recent_days.append(item)
+
+        monthly_trends: list[dict[str, Any]] = []
+        if capped_days > 30:
+            by_month: dict[str, list[sqlite3.Row]] = {}
+            for r in rows:
+                ym = str(r["date"])[:7]
+                by_month.setdefault(ym, []).append(r)
+            for ym in sorted(by_month.keys())[-12:]:
+                mrows = by_month[ym]
+                mrow: dict[str, Any] = {"month": ym, "days": len(mrows)}
+                for mk, col, scale, digits in (
+                    ("hrv_ms", "hrv", 1.0, 1),
+                    ("rhr_bpm", "resting_hr", 1.0, 1),
+                    ("sleep_h", "sleep_secs", 1.0 / 3600.0, 2),
+                    ("stress", "stress", 1.0, 1),
+                    ("readiness", "readiness", 1.0, 1),
+                ):
+                    vals = [float(x[col]) * scale for x in mrows if x[col] is not None]
+                    if vals:
+                        mrow[mk] = round(sum(vals) / len(vals), digits)
+                monthly_trends.append(mrow)
+
+        res: dict[str, Any] = {
+            "window_days": capped_days,
+            "start_date": start_str,
+            "end_date": ref_str,
+            "days_with_data": len(rows),
+            "metrics": metrics,
+            "recent_days": recent_days,
+        }
+        if monthly_trends:
+            res["monthly_trends"] = monthly_trends
+        return res
+
+    def _get_training_window_overview(
+        self,
+        *,
+        days: int = 30,
+        sport: str = "All",
+        end_epoch: int | None = None,
+    ) -> dict[str, Any]:
+        """Compact training overview strictly capped to max 365 days."""
+        capped_days = max(1, min(365, int(days)))
+        ref_ep = int(end_epoch if end_epoch is not None else time.time())
+        start_ep = ref_ep - capped_days * 86400
+        where = ["start_epoch IS NOT NULL", "start_epoch >= ?", "start_epoch <= ?"]
+        params: list[Any] = [start_ep, ref_ep]
+        if sport and sport != "All":
+            where.append("COALESCE(sport_type, type, 'Unknown') = ?")
+            params.append(sport)
+        wsql = " AND ".join(where)
+
+        r = self.conn.execute(
+            f"""
+            SELECT
+                COUNT(*) AS sessions,
+                COALESCE(SUM(distance), 0) / 1000.0 AS distance_km,
+                COALESCE(SUM(moving_time), 0) AS moving_time_sec,
+                COALESCE(SUM(total_elevation_gain), 0) AS elevation_m,
+                AVG(CASE WHEN average_heartrate > 0 THEN average_heartrate END) AS avg_hr,
+                COALESCE(SUM(CASE WHEN suffer_score > 0 THEN suffer_score ELSE 0 END), 0) AS suffer_score
+            FROM activities
+            WHERE {wsql}
+            """,
+            params,
+        ).fetchone()
+
+        sports_rows = self.conn.execute(
+            f"""
+            SELECT
+                COALESCE(sport_type, type, 'Unknown') AS sport,
+                COUNT(*) AS sessions,
+                ROUND(COALESCE(SUM(distance), 0) / 1000.0, 1) AS distance_km,
+                ROUND(COALESCE(SUM(moving_time), 0) / 3600.0, 1) AS moving_hours
+            FROM activities
+            WHERE {wsql}
+            GROUP BY sport
+            ORDER BY sessions DESC
+            LIMIT 8
+            """,
+            params,
+        ).fetchall()
+
+        recent_rows = self.conn.execute(
+            f"""
+            SELECT
+                start_date_local, name, COALESCE(sport_type, type, 'Unknown') AS sport,
+                distance, moving_time, total_elevation_gain, average_heartrate, suffer_score
+            FROM activities
+            WHERE {wsql}
+            ORDER BY start_epoch DESC
+            LIMIT 6
+            """,
+            params,
+        ).fetchall()
+
+        return {
+            "window_days": capped_days,
+            "sessions": int(r["sessions"] or 0) if r else 0,
+            "distance_km": round(float(r["distance_km"] or 0.0), 1) if r else 0.0,
+            "moving_hours": round(float(r["moving_time_sec"] or 0) / 3600.0, 1) if r else 0.0,
+            "elevation_m": round(float(r["elevation_m"] or 0.0)) if r else 0,
+            "avg_hr_bpm": round(float(r["avg_hr"]), 1) if r and r["avg_hr"] else None,
+            "suffer_score": round(float(r["suffer_score"] or 0.0), 1) if r else 0.0,
+            "sport_breakdown": [
+                {
+                    "sport": str(sr["sport"]),
+                    "sessions": int(sr["sessions"]),
+                    "distance_km": float(sr["distance_km"]),
+                    "moving_hours": float(sr["moving_hours"]),
+                }
+                for sr in sports_rows
+            ],
+            "recent_sessions": [
+                {
+                    "date": str(rr["start_date_local"] or "")[:10],
+                    "name": str(rr["name"] or ""),
+                    "sport": str(rr["sport"]),
+                    "distance_km": round(float(rr["distance"] or 0.0) / 1000.0, 2),
+                    "moving_min": round(float(rr["moving_time"] or 0) / 60.0, 1),
+                    "elevation_m": round(float(rr["total_elevation_gain"] or 0.0)),
+                    "avg_hr": round(float(rr["average_heartrate"]), 1) if rr["average_heartrate"] else None,
+                    "suffer_score": round(float(rr["suffer_score"]), 1) if rr["suffer_score"] else None,
+                }
+                for rr in recent_rows
+            ],
+        }
+
+    def get_coach_chat_context(
+        self,
+        *,
+        scope: str,
+        sport: str | None = None,
+        days: int | None = None,
+        month: str | None = None,
+        activity_id: int | None = None,
+        now_epoch: int | None = None,
+    ) -> dict[str, Any]:
+        """Build a compact, max-365-day coaching context for Training, Health, or single Activity."""
+        ref_ep = int(now_epoch if now_epoch is not None else time.time())
+
+        if scope == "training":
+            norm_sport = self._normalize_insight_sport(sport)
+            insight_ctx = self.get_insight_context(sport=norm_sport, now_epoch=ref_ep)
+            health_overview = self._get_wellness_range_summary(days=365)
+            context_key = f"training:{norm_sport}"
+            badge = f"Training · {norm_sport} · ≤365d"
+            if month and len(month) == 7:
+                badge = f"Training · {norm_sport} · {month}"
+            return {
+                "scope": "training",
+                "context_key": context_key,
+                "context_badge": badge,
+                "sport": norm_sport,
+                "viewed_month": month,
+                "max_days_cap": 365,
+                "training": insight_ctx,
+                "health_overview": health_overview,
+                "goal": insight_ctx.get("goal") or "",
+            }
+
+        if scope == "health":
+            # Strictly cap to max 365 days even if UI selected "All Time" (days=0 or None)
+            effective_days = 365 if (days is None or days <= 0) else min(365, max(7, int(days)))
+            health_summary = self._get_wellness_range_summary(days=effective_days)
+            training_overview = self._get_training_window_overview(
+                days=effective_days, sport="All", end_epoch=ref_ep
+            )
+            goal = self.get_coach_goal("All")
+            label_days = f"Last {effective_days}d" if effective_days < 365 else "Last 365d (max)"
+            return {
+                "scope": "health",
+                "context_key": "health",
+                "context_badge": f"Health · {label_days}",
+                "window_days": effective_days,
+                "max_days_cap": 365,
+                "health": health_summary,
+                "training_overview": training_overview,
+                "goal": goal,
+            }
+
+        if scope == "activity":
+            if activity_id is None:
+                raise ValueError("activity_id is required when scope='activity'")
+            detail = self.get_activity_detail_record(int(activity_id))
+            if not detail:
+                raise LookupError(f"Activity {activity_id} not found")
+            act_date = str(detail.get("start_date_local") or "")[:10]
+            epoch_row = self.conn.execute(
+                "SELECT start_epoch, workout_type FROM activities WHERE id = ?",
+                (int(activity_id),),
+            ).fetchone()
+            act_epoch = (
+                int(epoch_row["start_epoch"])
+                if epoch_row and epoch_row["start_epoch"] is not None
+                else ref_ep
+            )
+            if epoch_row and epoch_row["workout_type"] is not None:
+                detail["workout_type"] = epoch_row["workout_type"]
+            act_sport = str(detail.get("sport") or "Workout")
+            # Health overview around this specific activity (day of + 7d prior)
+            health_around = (
+                self._get_wellness_range_summary(days=8, end_date_iso=act_date)
+                if act_date
+                else None
+            )
+            # Recent training context leading up to this activity (7d & 30d)
+            prior_7d = self._get_training_window_overview(
+                days=7, sport=act_sport, end_epoch=int(act_epoch)
+            )
+            prior_30d = self._get_training_window_overview(
+                days=30, sport=act_sport, end_epoch=int(act_epoch)
+            )
+            goal = self.get_coach_goal(act_sport) or self.get_coach_goal("All")
+            short_name = str(detail.get("name") or f"Activity #{activity_id}")
+            if len(short_name) > 32:
+                short_name = short_name[:29].rstrip() + "..."
+            return {
+                "scope": "activity",
+                "context_key": f"activity:{int(activity_id)}",
+                "context_badge": f"Activity · {short_name}" + (f" ({act_date})" if act_date else ""),
+                "activity_id": int(activity_id),
+                "max_days_cap": 365,
+                "activity": detail,
+                "health_overview": health_around,
+                "prior_training_7d": prior_7d,
+                "prior_training_30d": prior_30d,
+                "goal": goal,
+            }
+
+        raise ValueError(f"Unsupported chat scope: {scope}")

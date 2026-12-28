@@ -5,6 +5,7 @@ import threading
 from collections import deque
 from dataclasses import asdict
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from rich.console import Console
@@ -14,6 +15,7 @@ from peakpulse.client import StravaClient
 from peakpulse.config import Settings
 from peakpulse.garmin_client import GarminPersonalClient
 from peakpulse.storage import Storage
+from peakpulse.strava_import import import_strava_export_zip
 from peakpulse.sync import SyncReport, run_sync, run_wellness_sync
 
 
@@ -280,6 +282,118 @@ class SyncManager:
         self._thread = threading.Thread(target=_worker, name="peakpulse-sync", daemon=True)
         self._thread.start()
         return True, "Sync started."
+
+    def start_strava_import(
+        self,
+        zip_path: Path,
+        *,
+        display_name: str | None = None,
+        overwrite: bool = False,
+        import_photos: bool = False,
+        cleanup_zip: bool = False,
+    ) -> tuple[bool, str]:
+        """Run a Strava Bulk Export ZIP import in the background with live SSE progress."""
+        label = display_name or zip_path.name
+        with self._lock:
+            if self._state["running"]:
+                return False, "A sync or import job is already running."
+            self._stop_event.clear()
+            self._state.update(
+                {
+                    "running": True,
+                    "phase": "import",
+                    "current": 0,
+                    "total": 0,
+                    "message": f"Starting Strava export import ({label})...",
+                    "waiting_seconds": 0,
+                    "wait_until_epoch": None,
+                    "last_error": None,
+                    "last_started_at": _now_iso(),
+                }
+            )
+            self._logs.append(
+                {
+                    "timestamp": _now_iso(),
+                    "level": "info",
+                    "text": (
+                        f"Started Strava export import: {label} "
+                        f"(overwrite={overwrite}, photos={import_photos})"
+                    ),
+                }
+            )
+
+        def _worker() -> None:
+            console = Console(quiet=True)
+            try:
+                self.settings.ensure_dirs()
+                with Storage(self.settings.db_path, self.settings.streams_dir) as storage:
+                    report = import_strava_export_zip(
+                        zip_path=zip_path,
+                        storage=storage,
+                        console=console,
+                        overwrite=overwrite,
+                        import_photos=import_photos,
+                        stop_event=self._stop_event,
+                        on_progress=self._update_progress,
+                        on_log=self._append_log,
+                    )
+
+                with self._lock:
+                    self._state["last_report"] = asdict(report)
+                    if report.cancelled:
+                        self._state["phase"] = "stopped"
+                        self._state["message"] = (
+                            f"Import stopped by user (+{report.activities_inserted} imported, "
+                            f"{report.activities_skipped} skipped)."
+                        )
+                    else:
+                        self._state["phase"] = "completed"
+                        parts = [f"+{report.activities_inserted} new"]
+                        if report.activities_updated > 0:
+                            parts.append(f"{report.activities_updated} updated")
+                        if report.activities_skipped > 0:
+                            parts.append(f"{report.activities_skipped} skipped")
+                        if report.streams_imported > 0:
+                            parts.append(f"{report.streams_imported} streams")
+                        if report.photos_imported > 0:
+                            parts.append(f"{report.photos_imported} photos")
+                        if report.errors > 0:
+                            parts.append(f"{report.errors} errors")
+                        self._state["message"] = "Strava export imported: " + ", ".join(parts) + "."
+                        self._logs.append(
+                            {
+                                "timestamp": _now_iso(),
+                                "level": "success",
+                                "text": self._state["message"],
+                            }
+                        )
+            except Exception as exc:
+                with self._lock:
+                    self._state["phase"] = "error"
+                    self._state["last_error"] = str(exc)
+                    self._state["message"] = f"Import error: {exc}"
+                    self._logs.append(
+                        {
+                            "timestamp": _now_iso(),
+                            "level": "error",
+                            "text": str(exc),
+                        }
+                    )
+            finally:
+                if cleanup_zip:
+                    try:
+                        zip_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                with self._lock:
+                    self._state["running"] = False
+                    self._state["waiting_seconds"] = 0
+                    self._state["wait_until_epoch"] = None
+                    self._state["last_finished_at"] = _now_iso()
+
+        self._thread = threading.Thread(target=_worker, name="peakpulse-import", daemon=True)
+        self._thread.start()
+        return True, "Strava export import started."
 
     def stop_sync(self) -> tuple[bool, str]:
         with self._lock:

@@ -13,11 +13,13 @@ from fastapi.testclient import TestClient
 from peakpulse.coach import (
     CoachError,
     CoachResult,
+    build_chat_prompt_payload,
     build_prompt_payload,
     discover_local_models,
     generate_coach_insight,
     list_providers,
     normalize_local_ai_base_url,
+    stream_coach_chat,
 )
 from peakpulse.config import Settings
 from peakpulse.storage import Storage
@@ -649,6 +651,147 @@ def test_local_ai_integrations_and_insights_api(tmp_path: Path, monkeypatch) -> 
         )
     assert r_gen.status_code == 200
     assert mock_gen.call_args.kwargs["timeout_seconds"] == 900.0
+
+
+def test_coach_chat_contexts_365d_cap_and_streaming(tmp_path: Path) -> None:
+    ref_epoch = int(time.time())
+    with _seed_storage(tmp_path, ref_epoch) as storage:
+        # Add wellness rows (recent + older than 365 days to verify strict 365d cap)
+        today_str = datetime.fromtimestamp(ref_epoch, tz=timezone.utc).strftime("%Y-%m-%d")
+        act1_row = storage.conn.execute(
+            "SELECT substr(start_date_local, 1, 10) AS d FROM activities WHERE id = 1"
+        ).fetchone()
+        act1_date = str(act1_row["d"])
+        storage.upsert_wellness_day(
+            {"date": today_str, "hrv": 62.0, "resting_hr": 49.0, "sleep_secs": 27000, "readiness": 81.0, "stress": 24}
+        )
+        storage.upsert_wellness_day(
+            {"date": act1_date, "hrv": 58.0, "resting_hr": 51.0, "sleep_secs": 25200, "readiness": 74.0, "stress": 31}
+        )
+        storage.upsert_wellness_day(
+            {"date": "2020-01-01", "hrv": 40.0, "resting_hr": 65.0, "sleep_secs": 18000}
+        )
+
+        # 1. Training context includes health_overview
+        ctx_tr = storage.get_coach_chat_context(scope="training", sport="Run", now_epoch=ref_epoch)
+        assert ctx_tr["context_key"] == "training:Run"
+        assert ctx_tr["max_days_cap"] == 365
+        assert ctx_tr["health_overview"] is not None
+        assert ctx_tr["health_overview"]["days_with_data"] == 2  # 2020-01-01 excluded by 365d cap
+
+        # 2. Health context with days=0 ("All Time") is strictly capped to 365 days and includes training_overview
+        ctx_hl = storage.get_coach_chat_context(scope="health", days=0, now_epoch=ref_epoch)
+        assert ctx_hl["context_key"] == "health"
+        assert ctx_hl["window_days"] == 365
+        assert ctx_hl["max_days_cap"] == 365
+        assert ctx_hl["health"]["days_with_data"] == 2  # 2020-01-01 excluded
+        assert ctx_hl["training_overview"]["sessions"] >= 4
+
+        # 3. Single activity context includes laps, splits, and health around that activity
+        ctx_act = storage.get_coach_chat_context(scope="activity", activity_id=1, now_epoch=ref_epoch)
+        assert ctx_act["context_key"] == "activity:1"
+        payload_act = build_chat_prompt_payload(ctx_act)
+        assert payload_act["activity"]["name"] == "Tempo Run"
+        assert len(payload_act["activity"]["laps"]) == 4
+        assert len(payload_act["activity"]["splits_km"]) == 4
+        assert payload_act["health_around_activity"] is not None
+
+    # 4. Streaming chat with mocked Local AI SSE
+    sse_body = (
+        'data: {"choices":[{"delta":{"content":"Ottima "}}]}\n\n'
+        'data: {"choices":[{"delta":{"content":"sessione!"}}]}\n\n'
+        "data: [DONE]\n\n"
+    )
+
+    def local_stream_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/chat/completions"
+        req_json = json.loads(request.content.decode("utf-8"))
+        assert req_json["stream"] is True
+        return httpx.Response(200, text=sse_body, headers={"Content-Type": "text/event-stream"})
+
+    settings = Settings(
+        client_id=None,
+        client_secret=None,
+        data_dir=tmp_path,
+        local_ai_base_url="http://localhost:1234/v1",
+    )
+    with httpx.Client(transport=httpx.MockTransport(local_stream_handler)) as http_client:
+        events = list(
+            stream_coach_chat(
+                settings=settings,
+                chat_context=ctx_act,
+                messages=[{"role": "user", "content": "Come sono andato?"}],
+                provider="local",
+                model="gemma-3-4b-it",
+                language="it",
+                http_client=http_client,
+            )
+        )
+    deltas = [e["text"] for e in events if e["type"] == "delta"]
+    assert "".join(deltas) == "Ottima sessione!"
+    assert events[-1]["type"] == "done"
+    assert events[-1]["text"] == "Ottima sessione!"
+
+    # 5. FastAPI /api/coach/chat GET, POST stream, and DELETE endpoints
+    app = create_app(settings=settings, enable_startup_sync=False)
+    client = TestClient(app)
+
+    with patch("peakpulse.coach.discover_local_models", return_value={
+        "reachable": True, "base_url": "http://localhost:1234/v1", "backend": "openai_compat",
+        "models": ["gemma-3-4b-it"], "error": None,
+    }):
+        r_get = client.get("/api/coach/chat", params={"scope": "activity", "activity_id": 1})
+    assert r_get.status_code == 200
+    assert r_get.json()["context_key"] == "activity:1"
+    assert r_get.json()["messages"] == []
+
+    def fake_stream(**kwargs):
+        yield {"type": "delta", "text": "Ottima "}
+        yield {"type": "delta", "text": "progressione!"}
+        yield {"type": "done", "provider": "local", "model": "gemma-3-4b-it", "text": "Ottima progressione!"}
+
+    with patch("peakpulse.web.app.stream_coach_chat", side_effect=fake_stream):
+        r_stream = client.post(
+            "/api/coach/chat/stream",
+            json={
+                "scope": "activity",
+                "activity_id": 1,
+                "message": "Analizza i miei lap",
+                "provider": "local",
+                "model": "gemma-3-4b-it",
+                "language": "it",
+            },
+        )
+    assert r_stream.status_code == 200
+    assert '"type": "delta"' in r_stream.text
+    assert '"type": "done"' in r_stream.text
+
+    # Messages persisted in SQLite
+    with patch("peakpulse.coach.discover_local_models", return_value={
+        "reachable": True, "base_url": "http://localhost:1234/v1", "backend": "openai_compat",
+        "models": ["gemma-3-4b-it"], "error": None,
+    }):
+        r_get2 = client.get("/api/coach/chat", params={"scope": "activity", "activity_id": 1})
+    assert len(r_get2.json()["messages"]) == 2
+    assert r_get2.json()["messages"][0]["role"] == "user"
+    assert r_get2.json()["messages"][1]["content"] == "Ottima progressione!"
+
+    # Restarting the app clears previous session's Ask Coach messages automatically
+    app_restarted = create_app(settings=settings, enable_startup_sync=False)
+    client_restarted = TestClient(app_restarted)
+    with patch("peakpulse.coach.discover_local_models", return_value={
+        "reachable": True, "base_url": "http://localhost:1234/v1", "backend": "openai_compat",
+        "models": ["gemma-3-4b-it"], "error": None,
+    }):
+        r_get3 = client_restarted.get("/api/coach/chat", params={"scope": "activity", "activity_id": 1})
+    assert r_get3.status_code == 200
+    assert r_get3.json()["messages"] == []
+
+    # Clear chat endpoint still works cleanly on empty history
+    r_del = client_restarted.delete("/api/coach/chat", params={"scope": "activity", "activity_id": 1})
+    assert r_del.status_code == 200
+    assert r_del.json()["deleted"] == 0
+
 
 
 

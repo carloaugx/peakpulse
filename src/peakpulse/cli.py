@@ -14,6 +14,7 @@ from peakpulse.config import load_settings
 from peakpulse.desktop import install_linux_desktop_entry, launch_desktop_app
 from peakpulse.garmin_client import GarminPersonalClient
 from peakpulse.storage import Storage
+from peakpulse.strava_import import import_strava_export_zip
 from peakpulse.sync import SyncReport, run_sync, run_wellness_sync
 
 app = typer.Typer(
@@ -213,6 +214,71 @@ def sync(
             "[yellow]15-minute API rate limit reached (--no-wait mode). "
             "Run the command again in a few minutes to continue.[/yellow]"
         )
+
+
+@app.command("import-strava")
+def import_strava(
+    zip_path: Path = typer.Argument(
+        ...,
+        exists=True,
+        dir_okay=False,
+        readable=True,
+        help="Path to the official Strava Bulk Export .zip archive.",
+    ),
+    overwrite: bool = typer.Option(
+        False,
+        "--overwrite",
+        help="Overwrite activities that already exist in the local archive.",
+    ),
+    photos: bool = typer.Option(
+        False,
+        "--photos",
+        help="Also import activity photos from the archive's media/ folder.",
+    ),
+    data_dir: Optional[Path] = typer.Option(
+        None, "--data-dir", help="Local directory for SQLite DB, Parquet files, and tokens."
+    ),
+) -> None:
+    """Import activities, per-second telemetry, laps, and photos from a Strava Export ZIP (offline, no API subscription required)."""
+    settings = load_settings(data_dir=data_dir)
+    settings.ensure_dirs()
+
+    try:
+        with Storage(settings.db_path, settings.streams_dir) as storage:
+            report = import_strava_export_zip(
+                zip_path=zip_path,
+                storage=storage,
+                console=console,
+                overwrite=overwrite,
+                import_photos=photos,
+            )
+            stats = storage.get_stats()
+    except KeyboardInterrupt:
+        console.print(
+            "\n[yellow]Import interrupted by user. All activities imported so far have been saved.[/yellow]"
+        )
+        raise typer.Exit(code=130)
+    except Exception as exc:
+        console.print(f"[red]Import failed:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    console.print()
+    table = Table(title="PeakPulse Strava Export Import Summary")
+    table.add_column("Metric", style="cyan")
+    table.add_column("Value", justify="right")
+    table.add_row("Archive rows", str(report.total_rows))
+    table.add_row("New activities imported", str(report.activities_inserted))
+    table.add_row("Updated activities", str(report.activities_updated))
+    table.add_row("Skipped (already present)", str(report.activities_skipped))
+    table.add_row("Parquet streams imported", str(report.streams_imported))
+    table.add_row("Per-second points saved", f"{report.stream_points_saved:,}")
+    table.add_row("Laps imported", str(report.laps_imported))
+    if report.photos_imported:
+        table.add_row("Photos imported", str(report.photos_imported))
+    if report.errors:
+        table.add_row("Skipped/errored rows", str(report.errors))
+    table.add_row("Total local activities", str(stats["total_activities"]))
+    console.print(table)
 
 
 @app.command()

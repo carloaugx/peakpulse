@@ -47,10 +47,19 @@ const state = {
   insightsData: null,
   insightsSelectedId: null,
   insightsGenerating: false,
+  coachChatOpen: false,
+  coachChatScope: null,
+  coachChatContextKey: null,
+  coachChatProviders: [],
+  coachChatMessages: [],
+  coachChatStreaming: false,
+  coachChatAbort: null,
   insightProviders: [],
   placeMarkersByRank: {},
   detailRecord: null,
   detailStreams: null,
+  detailReturnView: "activities",
+  detailReturnScrollTop: 0,
   detailTab: "laps",
   syncEventSource: null,
   wasSyncRunning: false,
@@ -78,6 +87,8 @@ const state = {
   healthData: null,
   settingsSavedTimer: null,
   updateInfo: null,
+  selectedImportFile: null,
+  importUploading: false,
 };
 
 // ---------- Formatting & Unit Helpers ----------
@@ -327,6 +338,26 @@ function applyInsightsVisibility() {
   if (navBtn) navBtn.classList.toggle("hidden", !enabled);
   if (!enabled && state.view === "insights") {
     switchView("monthly");
+  }
+  updateAskCoachButtonVisibility();
+}
+
+function updateAskCoachButtonVisibility() {
+  const btn = document.getElementById("btn-ask-coach");
+  if (!btn) return;
+  const aiReady = state.settings.ai_configured === true;
+  const onTraining = state.view === "monthly";
+  const onHealth = state.view === "health";
+  const detailPanel = document.getElementById("activity-detail-panel");
+  const onActivityDetail =
+    state.view === "activities" &&
+    detailPanel &&
+    !detailPanel.classList.contains("hidden") &&
+    Boolean(state.detailRecord && state.detailRecord.id);
+  const show = aiReady && (onTraining || onHealth || onActivityDetail);
+  btn.classList.toggle("hidden", !show);
+  if (!show && state.coachChatOpen) {
+    closeCoachDrawer();
   }
 }
 
@@ -1060,7 +1091,7 @@ const VIEW_META = {
   settings: ["Settings", "Appearance, units of measurement, default sport, and sync preferences"],
 };
 
-function switchView(viewName) {
+function switchView(viewName, { skipActivitiesLoad = false } = {}) {
   if (viewName === "insights" && state.settings.ai_configured !== true) {
     viewName = "monthly";
   }
@@ -1101,6 +1132,7 @@ function switchView(viewName) {
   document.getElementById("health-topbar-controls").style.display = isHealth ? "flex" : "none";
   document.getElementById("filter-sport").style.display = showGlobalSport ? "" : "none";
   document.getElementById("filter-year").style.display = showGlobalYear ? "" : "none";
+  updateAskCoachButtonVisibility();
 
   if (viewName === "overview") {
     loadOverview().catch(console.error);
@@ -1120,7 +1152,9 @@ function switchView(viewName) {
     }
   } else if (viewName === "activities") {
     closeActivityDetail();
-    loadActivities().catch(console.error);
+    if (!skipActivitiesLoad) {
+      loadActivities().catch(console.error);
+    }
   } else if (viewName === "photos") {
     loadPhotos().catch(console.error);
   } else if (viewName === "records") {
@@ -1849,8 +1883,7 @@ function renderMonthlySessions(sessions) {
       <td><div class="badge-group">${badges.join("")}</div></td>
     `;
     tr.addEventListener("click", () => {
-      switchView("activities");
-      openActivityDetail(act.id);
+      openActivityFromView(act.id, "monthly");
     });
     tbody.appendChild(tr);
   });
@@ -2657,7 +2690,7 @@ async function loadActivities() {
         <td class="num">${act.average_heartrate ? `${act.average_heartrate} bpm` : "—"}</td>
         <td><div class="badge-group">${badges.join("")}</div></td>
       `;
-      tr.addEventListener("click", () => openActivityDetail(act.id));
+      tr.addEventListener("click", () => openActivityFromView(act.id, "activities"));
       tbody.appendChild(tr);
     });
     resolveMissingActivityCities(data.items);
@@ -2688,13 +2721,64 @@ function escapeHtml(text) {
     .replace(/'/g, "&#39;");
 }
 
+function openActivityFromView(activityId, returnView = null) {
+  const mainEl = document.querySelector(".main");
+  const fromView = returnView || state.view || "activities";
+  state.detailReturnView = fromView;
+  state.detailReturnScrollTop = mainEl ? mainEl.scrollTop : window.scrollY || 0;
+  if (state.view !== "activities") {
+    switchView("activities", { skipActivitiesLoad: true });
+  }
+  openActivityDetail(activityId).catch(console.error);
+}
+
+function handleBackFromActivityDetail() {
+  const targetView = state.detailReturnView || "activities";
+  const savedScroll = state.detailReturnScrollTop || 0;
+  closeActivityDetail();
+  if (targetView !== "activities") {
+    state.detailReturnView = "activities";
+    switchView(targetView);
+    requestAnimationFrame(() => {
+      const mainEl = document.querySelector(".main");
+      if (mainEl) mainEl.scrollTop = savedScroll;
+      window.scrollTo(0, savedScroll);
+    });
+  } else {
+    requestAnimationFrame(() => {
+      const mainEl = document.querySelector(".main");
+      if (mainEl) mainEl.scrollTop = savedScroll;
+      window.scrollTo(0, savedScroll);
+    });
+  }
+}
+
 async function openActivityDetail(activityId) {
   document.getElementById("activities-list-panel").classList.add("hidden");
   document.getElementById("activity-detail-panel").classList.remove("hidden");
 
+  // Update back button label to reflect origin view and scroll smoothly to top
+  const backBtn = document.getElementById("back-to-activities");
+  if (backBtn) {
+    const labelMap = {
+      monthly: "Training",
+      records: "Records",
+      photos: "Photos",
+      places: "Places",
+      overview: "Overview",
+      activities: "Activities",
+    };
+    const destLabel = labelMap[state.detailReturnView] || "Activities";
+    backBtn.innerHTML = `&larr; Back to ${destLabel}`;
+  }
+  const mainEl = document.querySelector(".main");
+  if (mainEl) mainEl.scrollTop = 0;
+  window.scrollTo(0, 0);
+
   const record = await apiGet(`/api/activities/${activityId}`);
   state.detailRecord = record;
   state.detailStreams = null;
+  updateAskCoachButtonVisibility();
 
   document.getElementById("detail-name").textContent = record.name || "Untitled Activity";
   const detailParts = [record.sport];
@@ -2743,6 +2827,8 @@ async function openActivityDetail(activityId) {
 function closeActivityDetail() {
   document.getElementById("activity-detail-panel").classList.add("hidden");
   document.getElementById("activities-list-panel").classList.remove("hidden");
+  state.detailRecord = null;
+  updateAskCoachButtonVisibility();
 }
 
 function renderDetailMap(record, streams) {
@@ -2975,6 +3061,10 @@ function renderStatus(data) {
   document.getElementById("btn-sync-summary").disabled = sync.running;
   const syncHealthBtn = document.getElementById("btn-sync-health");
   if (syncHealthBtn) syncHealthBtn.disabled = sync.running;
+  const importStartBtn = document.getElementById("btn-import-start");
+  if (importStartBtn) importStartBtn.disabled = sync.running || !state.selectedImportFile || state.importUploading;
+  const importChooseBtn = document.getElementById("btn-import-choose");
+  if (importChooseBtn) importChooseBtn.disabled = sync.running || state.importUploading;
   document.getElementById("btn-sync-stop").classList.toggle("hidden", !sync.running);
 
   // Progress
@@ -2990,15 +3080,21 @@ function renderStatus(data) {
 
   // Auth
   const authBadge = document.getElementById("auth-status-badge");
+  const hasLocalArchive = (archive.total_activities || 0) > 0;
   if (auth.authenticated) {
     authBadge.textContent = "Connected";
     authBadge.className = "badge badge-ok";
     document.getElementById("auth-athlete").textContent = auth.athlete_name || String(auth.athlete_id || "Athlete");
     document.getElementById("auth-expiry").textContent = auth.expires_at ? auth.expires_at.replace("T", " ").slice(0, 19) + " UTC" : "—";
+  } else if (hasLocalArchive) {
+    authBadge.textContent = "Offline Archive";
+    authBadge.className = "badge badge-idle";
+    document.getElementById("auth-athlete").textContent = "ZIP import active · API optional in Settings";
+    document.getElementById("auth-expiry").textContent = "—";
   } else {
-    authBadge.textContent = "Not Authenticated";
-    authBadge.className = "badge badge-err";
-    document.getElementById("auth-athlete").textContent = "Configure in Settings → Integrations";
+    authBadge.textContent = "Not Connected";
+    authBadge.className = "badge badge-idle";
+    document.getElementById("auth-athlete").textContent = "Import ZIP below or connect in Settings";
     document.getElementById("auth-expiry").textContent = "—";
   }
   if (data.data_dir) {
@@ -3037,6 +3133,12 @@ function renderStatus(data) {
       state.settings.auto_sync_on_startup = data.settings.auto_sync_on_startup;
       const autoChk = document.getElementById("set-auto-sync");
       if (autoChk) autoChk.checked = data.settings.auto_sync_on_startup;
+    }
+    if (typeof data.settings.photos_enabled === "boolean" && state.settings.photos_enabled !== data.settings.photos_enabled) {
+      state.settings.photos_enabled = data.settings.photos_enabled;
+      const phChk = document.getElementById("set-photos-enabled");
+      if (phChk) phChk.checked = state.settings.photos_enabled;
+      updatePhotosNavVisibility();
     }
   }
 
@@ -3099,6 +3201,155 @@ async function triggerSync(mode, limit = null, { wellnessOnly = false } = {}) {
   } catch (err) {
     alert(err.message);
   }
+}
+
+function setImportStatus(text, tone = "info") {
+  const el = document.getElementById("import-status-msg");
+  if (!el) return;
+  if (!text) {
+    el.textContent = "";
+    el.className = "int-msg hidden";
+    return;
+  }
+  el.textContent = text;
+  el.className = `int-msg int-msg-${tone}`;
+}
+
+function selectImportFile(file) {
+  const dropzone = document.getElementById("import-dropzone");
+  const titleEl = document.getElementById("import-dropzone-title");
+  const subEl = document.getElementById("import-dropzone-sub");
+  const startBtn = document.getElementById("btn-import-start");
+
+  if (!file) {
+    state.selectedImportFile = null;
+    if (dropzone) dropzone.classList.remove("has-file");
+    if (titleEl) titleEl.innerHTML = "Drop your Strava <code>export_*.zip</code> here, or click to browse";
+    if (subEl) subEl.innerHTML = "Supports <code>activities.csv</code> with <code>.fit.gz</code>, <code>.gpx</code>, <code>.tcx</code> telemetry and <code>media/</code> photos";
+    if (startBtn) startBtn.disabled = true;
+    return;
+  }
+
+  if (!file.name.toLowerCase().endsWith(".zip")) {
+    setImportStatus("Please select a .zip archive exported from Strava.", "err");
+    return;
+  }
+
+  state.selectedImportFile = file;
+  setImportStatus("", "info");
+  if (dropzone) dropzone.classList.add("has-file");
+  if (titleEl) titleEl.textContent = file.name;
+  if (subEl) subEl.textContent = `Ready to import (${fmtBytes(file.size)})`;
+  if (startBtn) startBtn.disabled = state.syncRunning || state.importUploading;
+}
+
+function startStravaZipImport() {
+  const file = state.selectedImportFile;
+  if (!file || state.syncRunning || state.importUploading) return;
+
+  const overwrite = Boolean(document.getElementById("opt-import-overwrite")?.checked);
+  const importPhotos = Boolean(document.getElementById("opt-import-photos")?.checked);
+  const startBtn = document.getElementById("btn-import-start");
+  const chooseBtn = document.getElementById("btn-import-choose");
+
+  state.importUploading = true;
+  if (startBtn) startBtn.disabled = true;
+  if (chooseBtn) chooseBtn.disabled = true;
+  setImportStatus(`Uploading ${file.name} (0%)...`, "info");
+
+  const params = new URLSearchParams({
+    filename: file.name,
+    overwrite: String(overwrite),
+    import_photos: String(importPhotos),
+  });
+
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", `/api/import/strava-zip?${params.toString()}`, true);
+  xhr.setRequestHeader("Content-Type", "application/zip");
+
+  xhr.upload.onprogress = (ev) => {
+    if (ev.lengthComputable && ev.total > 0) {
+      const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+      setImportStatus(
+        pct < 100
+          ? `Uploading ${file.name} (${pct}%)...`
+          : `Upload complete. Starting archive import...`,
+        "info"
+      );
+    }
+  };
+
+  xhr.onload = () => {
+    state.importUploading = false;
+    let body = {};
+    try {
+      body = JSON.parse(xhr.responseText || "{}");
+    } catch {
+      body = {};
+    }
+    if (xhr.status >= 200 && xhr.status < 300) {
+      setImportStatus(body.message || "Strava export import started. Follow progress above.", "ok");
+      selectImportFile(null);
+      const inputEl = document.getElementById("import-zip-input");
+      if (inputEl) inputEl.value = "";
+      loadStatus().catch(console.error);
+    } else {
+      setImportStatus(body.detail || `Import failed (HTTP ${xhr.status}).`, "err");
+      if (startBtn) startBtn.disabled = state.syncRunning || !state.selectedImportFile;
+      if (chooseBtn) chooseBtn.disabled = state.syncRunning;
+    }
+  };
+
+  xhr.onerror = () => {
+    state.importUploading = false;
+    setImportStatus("Upload failed: could not reach local PeakPulse server.", "err");
+    if (startBtn) startBtn.disabled = state.syncRunning || !state.selectedImportFile;
+    if (chooseBtn) chooseBtn.disabled = state.syncRunning;
+  };
+
+  xhr.send(file);
+}
+
+function initStravaImportUI() {
+  const dropzone = document.getElementById("import-dropzone");
+  const fileInput = document.getElementById("import-zip-input");
+  const chooseBtn = document.getElementById("btn-import-choose");
+  const startBtn = document.getElementById("btn-import-start");
+  if (!dropzone || !fileInput) return;
+
+  const openPicker = () => {
+    if (state.syncRunning || state.importUploading) return;
+    fileInput.click();
+  };
+
+  dropzone.addEventListener("click", openPicker);
+  dropzone.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      openPicker();
+    }
+  });
+  if (chooseBtn) chooseBtn.addEventListener("click", openPicker);
+  if (startBtn) startBtn.addEventListener("click", startStravaZipImport);
+
+  fileInput.addEventListener("change", () => {
+    const file = fileInput.files && fileInput.files[0];
+    if (file) selectImportFile(file);
+  });
+
+  dropzone.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    dropzone.classList.add("dragover");
+  });
+  dropzone.addEventListener("dragleave", () => {
+    dropzone.classList.remove("dragover");
+  });
+  dropzone.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dropzone.classList.remove("dragover");
+    const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (file) selectImportFile(file);
+  });
 }
 
 // ---------- Health Tab (Garmin Connect Personal API) ----------
@@ -4346,13 +4597,16 @@ function syncInsightModelSelect() {
 
 function updateGenerateButtonState() {
   const genBtn = document.getElementById("btn-insight-generate");
+  const genLabel = document.getElementById("btn-insight-generate-label");
   const provId = document.getElementById("insight-provider").value;
   const modelVal = document.getElementById("insight-model").value;
   const hasConfigured = Boolean(provId) && state.insightProviders.some((p) => p.id === provId && p.configured);
   const hasModel = Boolean(modelVal);
   const hasActivities = (state.insightsData?.context?.total_activities_all_time || 0) > 0;
   genBtn.disabled = state.insightsGenerating || !hasConfigured || !hasModel || !hasActivities;
-  genBtn.textContent = state.insightsGenerating ? "Analyzing..." : "Generate Coach Insight";
+  const labelText = state.insightsGenerating ? "Analyzing..." : "Generate Coach Insight";
+  if (genLabel) genLabel.textContent = labelText;
+  else genBtn.textContent = labelText;
 }
 
 function renderInsightHorizons(context) {
@@ -4673,6 +4927,530 @@ async function checkForUpdates() {
 
 // ---------- Init ----------
 
+// ---------- Ask Coach Interactive Chat Drawer ----------
+
+function getActiveCoachChatParams() {
+  if (state.view === "monthly") {
+    const monthEl = document.getElementById("filter-month");
+    return {
+      scope: "training",
+      sport: state.monthlySport || "All",
+      month: monthEl && monthEl.value ? monthEl.value : "",
+    };
+  }
+  if (state.view === "health") {
+    const rangeEl = document.getElementById("health-range");
+    const rawDays = rangeEl ? parseInt(rangeEl.value, 10) : 30;
+    return {
+      scope: "health",
+      days: Number.isFinite(rawDays) ? rawDays : 30,
+    };
+  }
+  if (state.view === "activities" && state.detailRecord && state.detailRecord.id) {
+    return {
+      scope: "activity",
+      activity_id: state.detailRecord.id,
+    };
+  }
+  return null;
+}
+
+function getCoachQuickPrompts(scope, lang) {
+  const isIt = lang !== "en";
+  if (scope === "health") {
+    return isIt
+      ? [
+          "Come sta andando il mio recupero (HRV, sonno, FC a riposo) rispetto al carico di allenamento?",
+          "Vedi segnali di fatica accumulata o sovrallenamento negli ultimi 30 giorni?",
+          "Come dovrei calibrare l'intensità della prossima settimana in base ai miei dati Health?",
+        ]
+      : [
+          "How is my recovery (HRV, sleep, resting HR) trending compared to my training load?",
+          "Do you see any signs of accumulated fatigue or overreaching over the last 30 days?",
+          "How should I adjust next week's training intensity based on my Health metrics?",
+        ];
+  }
+  if (scope === "activity") {
+    return isIt
+      ? [
+          "Analizza questa sessione: ritmo, gestione dei lap/split e deriva cardiaca.",
+          "Come si inserisce questo allenamento rispetto al mio stato di recupero e carico recente?",
+          "Cosa ha funzionato bene e cosa miglioreresti la prossima volta?",
+        ]
+      : [
+          "Analyze this workout: pacing, lap/split execution, and cardiac drift.",
+          "How does this session fit with my recent recovery state and training load?",
+          "What went well and what would you adjust next time?",
+        ];
+  }
+  return isIt
+    ? [
+        "Come sto gestendo il carico e il recupero in questo periodo?",
+        "Quali sono i punti forti e le aree da migliorare negli ultimi 30 giorni?",
+        "Che allenamenti mi consigli di prioritizzare nei prossimi 7 giorni?",
+      ]
+    : [
+        "How am I balancing training load and recovery right now?",
+        "What are my main strengths and watch-outs over the last 30 days?",
+        "What workouts should I prioritize over the next 7 days?",
+      ];
+}
+
+function renderSafeChatMarkdown(rawText) {
+  const escaped = escapeHtml(String(rawText || ""));
+  const lines = escaped.split(/\r?\n/);
+  const out = [];
+  let inList = false;
+
+  const formatInline = (s) =>
+    s
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const listMatch = trimmed.match(/^[-*•]\s+(.*)$/);
+    if (listMatch) {
+      if (!inList) {
+        out.push("<ul>");
+        inList = true;
+      }
+      out.push(`<li>${formatInline(listMatch[1])}</li>`);
+      continue;
+    }
+    if (inList) {
+      out.push("</ul>");
+      inList = false;
+    }
+    if (!trimmed) {
+      continue;
+    }
+    const headingMatch = trimmed.match(/^#{1,4}\s+(.*)$/);
+    if (headingMatch) {
+      out.push(`<p><strong>${formatInline(headingMatch[1])}</strong></p>`);
+    } else {
+      out.push(`<p>${formatInline(trimmed)}</p>`);
+    }
+  }
+  if (inList) out.push("</ul>");
+  return out.join("") || `<p>${escaped}</p>`;
+}
+
+function setCoachChatError(text) {
+  const el = document.getElementById("coach-chat-error");
+  if (!el) return;
+  if (!text) {
+    el.textContent = "";
+    el.classList.add("hidden");
+  } else {
+    el.textContent = text;
+    el.classList.remove("hidden");
+  }
+}
+
+function renderCoachChatProviders(providers) {
+  state.coachChatProviders = providers || [];
+  const provSel = document.getElementById("coach-chat-provider");
+  const modelSel = document.getElementById("coach-chat-model");
+  if (!provSel || !modelSel) return;
+
+  const configured = state.coachChatProviders.filter((p) => p.configured);
+  provSel.innerHTML = "";
+  if (configured.length === 0) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "AI not available (no key)";
+    opt.disabled = true;
+    opt.selected = true;
+    provSel.appendChild(opt);
+    provSel.disabled = true;
+    modelSel.innerHTML = "<option value=\"\" disabled selected>—</option>";
+    modelSel.disabled = true;
+    updateCoachChatSendState();
+    return;
+  }
+
+  provSel.disabled = false;
+  configured.forEach((p) => {
+    const opt = document.createElement("option");
+    opt.value = p.id;
+    opt.textContent = p.label;
+    provSel.appendChild(opt);
+  });
+
+  const savedProv = safeStorageGet("peakpulse-insight-provider", "");
+  const chosen = configured.find((p) => p.id === savedProv) || configured[0];
+  provSel.value = chosen.id;
+  syncCoachChatModelSelect();
+}
+
+function syncCoachChatModelSelect() {
+  const provSel = document.getElementById("coach-chat-provider");
+  const modelSel = document.getElementById("coach-chat-model");
+  if (!provSel || !modelSel) return;
+  const provId = provSel.value;
+  const spec = state.coachChatProviders.find((p) => p.id === provId && p.configured);
+  modelSel.innerHTML = "";
+  const models = spec && Array.isArray(spec.models) ? spec.models : [];
+  if (!spec || models.length === 0) {
+    modelSel.innerHTML = "<option value=\"\" disabled selected>No models found</option>";
+    modelSel.disabled = true;
+    updateCoachChatSendState();
+    return;
+  }
+  modelSel.disabled = false;
+  models.forEach((m) => {
+    const opt = document.createElement("option");
+    opt.value = m;
+    opt.textContent = m;
+    modelSel.appendChild(opt);
+  });
+  const savedModel = safeStorageGet(`peakpulse-insight-model-${provId}`, "");
+  modelSel.value = models.includes(savedModel) ? savedModel : (spec.default_model || models[0]);
+  updateCoachChatSendState();
+}
+
+function updateCoachChatSendState() {
+  const sendBtn = document.getElementById("btn-coach-chat-send");
+  const inputEl = document.getElementById("coach-chat-input");
+  const provVal = document.getElementById("coach-chat-provider")?.value || "";
+  const modelVal = document.getElementById("coach-chat-model")?.value || "";
+  const ready = Boolean(provVal) && Boolean(modelVal);
+  if (sendBtn) {
+    sendBtn.disabled = state.coachChatStreaming || !ready;
+    sendBtn.textContent = state.coachChatStreaming ? "..." : "Send";
+  }
+  if (inputEl) {
+    inputEl.disabled = state.coachChatStreaming || !ready;
+  }
+}
+
+function renderCoachChatMessages() {
+  const box = document.getElementById("coach-chat-messages");
+  if (!box) return;
+  const msgs = state.coachChatMessages || [];
+  if (msgs.length === 0) {
+    const lang = state.settings.coach_language || "it";
+    const isIt = lang !== "en";
+    const scope = state.coachChatScope || "training";
+    const chips = getCoachQuickPrompts(scope, lang);
+    const introSub =
+      scope === "health"
+        ? (isIt
+            ? "Fai domande sui tuoi dati Health (HRV, sonno, FC a riposo, stress) integrati con le attività svolte (max ultimi 365 giorni)."
+            : "Ask about your Health metrics (HRV, sleep, resting HR, stress) paired with your recent training overview (max 365 days).")
+        : scope === "activity"
+          ? (isIt
+              ? "Fai domande su questa singola attività (ritmo, lap, split, FC) contestualizzata con il tuo recupero Health."
+              : "Ask about this specific workout (pacing, laps, splits, HR) contextualized with your Health recovery state.")
+          : (isIt
+              ? "Fai domande sui tuoi allenamenti (max ultimi 365 giorni) integrati con una panoramica del tuo stato Health."
+              : "Ask about your training progress (max 365 days) paired with an overview of your Health status.");
+    box.innerHTML = `
+      <div class="coach-chat-empty">
+        <div class="coach-chat-empty-title">${isIt ? "Chiedi al tuo AI Coach" : "Ask your AI Coach"}</div>
+        <div class="coach-chat-empty-sub">${escapeHtml(introSub)}</div>
+        <div class="coach-chat-chips">
+          ${chips
+            .map(
+              (q) =>
+                `<button type="button" class="coach-chat-chip" data-prompt="${escapeHtml(q)}">${escapeHtml(q)}</button>`
+            )
+            .join("")}
+        </div>
+      </div>
+    `;
+    box.querySelectorAll(".coach-chat-chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const prompt = chip.getAttribute("data-prompt") || "";
+        if (prompt) sendCoachChatMessage(prompt).catch(console.error);
+      });
+    });
+    return;
+  }
+
+  box.innerHTML = msgs
+    .map((m) => {
+      const isUser = m.role === "user";
+      const bodyHtml = isUser ? escapeHtml(m.content || "") : renderSafeChatMarkdown(m.content || "");
+      const metaParts = [];
+      if (!isUser && m.model) {
+        const provLabel = m.provider === "local" ? "Local AI" : (m.provider || "");
+        metaParts.push(provLabel ? `${provLabel} · ${m.model}` : m.model);
+      }
+      if (m.created_at) {
+        metaParts.push(fmtDateTimeLocal(m.created_at));
+      }
+      return `
+        <div class="coach-msg ${isUser ? "user" : "assistant"}">
+          <div class="coach-msg-bubble">${bodyHtml}</div>
+          ${metaParts.length ? `<div class="coach-msg-meta">${escapeHtml(metaParts.join(" · "))}</div>` : ""}
+        </div>
+      `;
+    })
+    .join("");
+  box.scrollTop = box.scrollHeight;
+}
+
+async function openCoachDrawer() {
+  const params = getActiveCoachChatParams();
+  if (!params || state.settings.ai_configured !== true) return;
+
+  state.coachChatOpen = true;
+  state.coachChatScope = params.scope;
+  setCoachChatError("");
+
+  document.getElementById("coach-drawer-backdrop")?.classList.remove("hidden");
+  document.getElementById("coach-drawer")?.classList.remove("hidden");
+
+  const qs = new URLSearchParams({ scope: params.scope });
+  if (params.sport) qs.set("sport", params.sport);
+  if (params.month) qs.set("month", params.month);
+  if (params.days !== undefined) qs.set("days", String(params.days));
+  if (params.activity_id) qs.set("activity_id", String(params.activity_id));
+
+  const badgeEl = document.getElementById("coach-drawer-context-badge");
+  if (badgeEl) badgeEl.textContent = "Loading context...";
+
+  try {
+    const data = await apiGet(`/api/coach/chat?${qs.toString()}`);
+    state.coachChatContextKey = data.context_key;
+    state.coachChatMessages = data.messages || [];
+    if (badgeEl) badgeEl.textContent = data.context_badge || params.scope;
+    renderCoachChatProviders(data.providers || []);
+    renderCoachChatMessages();
+    const inputEl = document.getElementById("coach-chat-input");
+    if (inputEl && !inputEl.disabled) inputEl.focus();
+  } catch (err) {
+    setCoachChatError(err.message || "Could not load coach chat.");
+  }
+}
+
+function closeCoachDrawer() {
+  if (state.coachChatAbort) {
+    try {
+      state.coachChatAbort.abort();
+    } catch {
+      // ignore
+    }
+    state.coachChatAbort = null;
+  }
+  state.coachChatStreaming = false;
+  state.coachChatOpen = false;
+  document.getElementById("coach-drawer")?.classList.add("hidden");
+  document.getElementById("coach-drawer-backdrop")?.classList.add("hidden");
+  updateCoachChatSendState();
+}
+
+async function clearCoachChat() {
+  const params = getActiveCoachChatParams();
+  if (!params) return;
+  if (state.coachChatStreaming) return;
+  setCoachChatError("");
+  const qs = new URLSearchParams({ scope: params.scope });
+  if (params.sport) qs.set("sport", params.sport);
+  if (params.activity_id) qs.set("activity_id", String(params.activity_id));
+  try {
+    await apiDelete(`/api/coach/chat?${qs.toString()}`);
+    state.coachChatMessages = [];
+    renderCoachChatMessages();
+  } catch (err) {
+    setCoachChatError(err.message || "Could not clear conversation.");
+  }
+}
+
+async function sendCoachChatMessage(textOverride = null) {
+  if (state.coachChatStreaming) return;
+  const params = getActiveCoachChatParams();
+  if (!params) return;
+
+  const inputEl = document.getElementById("coach-chat-input");
+  const rawText = textOverride !== null ? String(textOverride) : (inputEl ? inputEl.value : "");
+  const message = rawText.trim();
+  if (!message) return;
+
+  const provider = document.getElementById("coach-chat-provider")?.value || "";
+  const model = document.getElementById("coach-chat-model")?.value || "";
+  if (!provider || !model) {
+    setCoachChatError("Select a configured AI provider and model first.");
+    return;
+  }
+
+  if (inputEl && textOverride === null) {
+    inputEl.value = "";
+    inputEl.style.height = "auto";
+  }
+  setCoachChatError("");
+  state.coachChatStreaming = true;
+  updateCoachChatSendState();
+
+  const tempUserMsg = {
+    role: "user",
+    content: message,
+    created_at: new Date().toISOString(),
+  };
+  state.coachChatMessages = [...(state.coachChatMessages || []), tempUserMsg];
+  renderCoachChatMessages();
+
+  // Append streaming assistant bubble
+  const box = document.getElementById("coach-chat-messages");
+  const streamEl = document.createElement("div");
+  streamEl.className = "coach-msg assistant";
+  const bubbleEl = document.createElement("div");
+  bubbleEl.className = "coach-msg-bubble";
+  bubbleEl.innerHTML = `<span class="coach-typing-cursor"></span>`;
+  streamEl.appendChild(bubbleEl);
+  if (box) {
+    box.appendChild(streamEl);
+    box.scrollTop = box.scrollHeight;
+  }
+
+  const controller = new AbortController();
+  state.coachChatAbort = controller;
+  let accumulated = "";
+  let finalizedMessage = null;
+
+  try {
+    const body = {
+      scope: params.scope,
+      message,
+      provider,
+      model,
+      language: state.settings.coach_language || "it",
+    };
+    if (params.sport) body.sport = params.sport;
+    if (params.month) body.month = params.month;
+    if (params.days !== undefined) body.days = params.days;
+    if (params.activity_id) body.activity_id = params.activity_id;
+
+    const res = await fetch("/api/coach/chat/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(errBody.detail || res.statusText);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split("\n\n");
+      buffer = parts.pop() || "";
+
+      for (const part of parts) {
+        const line = part.trim();
+        if (!line.startsWith("data:")) continue;
+        const jsonStr = line.slice(5).trim();
+        if (!jsonStr) continue;
+        let ev;
+        try {
+          ev = JSON.parse(jsonStr);
+        } catch {
+          continue;
+        }
+        if (ev.type === "delta" && ev.text) {
+          accumulated += ev.text;
+          bubbleEl.innerHTML = `${renderSafeChatMarkdown(accumulated)}<span class="coach-typing-cursor"></span>`;
+          if (box) box.scrollTop = box.scrollHeight;
+        } else if (ev.type === "done" && ev.message) {
+          finalizedMessage = ev.message;
+        } else if (ev.type === "error") {
+          throw new Error(ev.detail || "Coach chat streaming error.");
+        }
+      }
+    }
+
+    if (finalizedMessage) {
+      state.coachChatMessages.push(finalizedMessage);
+      renderCoachChatMessages();
+    } else if (accumulated) {
+      state.coachChatMessages.push({
+        role: "assistant",
+        content: accumulated,
+        provider,
+        model,
+        created_at: new Date().toISOString(),
+      });
+      renderCoachChatMessages();
+    } else {
+      streamEl.remove();
+    }
+  } catch (err) {
+    streamEl.remove();
+    if (err.name !== "AbortError") {
+      setCoachChatError(err.message || "Failed to get coach response.");
+    }
+  } finally {
+    state.coachChatAbort = null;
+    state.coachChatStreaming = false;
+    updateCoachChatSendState();
+    if (inputEl && !inputEl.disabled && state.coachChatOpen) {
+      inputEl.focus();
+    }
+  }
+}
+
+function initCoachChatUI() {
+  const askBtn = document.getElementById("btn-ask-coach");
+  if (askBtn) {
+    askBtn.addEventListener("click", () => {
+      if (state.coachChatOpen) closeCoachDrawer();
+      else openCoachDrawer().catch(console.error);
+    });
+  }
+  document.getElementById("btn-coach-drawer-close")?.addEventListener("click", closeCoachDrawer);
+  document.getElementById("coach-drawer-backdrop")?.addEventListener("click", closeCoachDrawer);
+  document.getElementById("btn-coach-chat-clear")?.addEventListener("click", () => {
+    clearCoachChat().catch(console.error);
+  });
+
+  document.getElementById("coach-chat-provider")?.addEventListener("change", (e) => {
+    safeStorageSet("peakpulse-insight-provider", e.target.value);
+    syncCoachChatModelSelect();
+  });
+  document.getElementById("coach-chat-model")?.addEventListener("change", (e) => {
+    const prov = document.getElementById("coach-chat-provider")?.value || "";
+    if (prov) safeStorageSet(`peakpulse-insight-model-${prov}`, e.target.value);
+    updateCoachChatSendState();
+  });
+
+  const form = document.getElementById("coach-chat-form");
+  const input = document.getElementById("coach-chat-input");
+  if (form) {
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      sendCoachChatMessage().catch(console.error);
+    });
+  }
+  if (input) {
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendCoachChatMessage().catch(console.error);
+      }
+    });
+    input.addEventListener("input", () => {
+      input.style.height = "auto";
+      input.style.height = `${Math.min(120, input.scrollHeight)}px`;
+    });
+  }
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.coachChatOpen) {
+      closeCoachDrawer();
+    }
+  });
+}
+
 function initApp() {
   // Attach all UI handlers first so navigation and buttons always work
   const openExternalGithub = (url) => {
@@ -4841,8 +5619,7 @@ function initApp() {
     e.preventDefault();
     const actId = Number(link.getAttribute("data-open-activity"));
     if (actId) {
-      switchView("activities");
-      openActivityDetail(actId);
+      openActivityFromView(actId, state.view);
     }
   });
 
@@ -4917,7 +5694,7 @@ function initApp() {
     loadActivities().catch(console.error);
   });
 
-  document.getElementById("back-to-activities").addEventListener("click", closeActivityDetail);
+  document.getElementById("back-to-activities").addEventListener("click", handleBackFromActivityDetail);
 
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -5056,8 +5833,7 @@ function initApp() {
     const item = state.photosItems[state.lightboxIndex];
     if (!item) return;
     closePhotoLightbox();
-    switchView("activities");
-    openActivityDetail(item.activity_id);
+    openActivityFromView(item.activity_id, "photos");
   });
   document.getElementById("photo-lightbox").addEventListener("click", (e) => {
     if (e.target.id === "photo-lightbox" || e.target.classList.contains("lightbox-stage")) {
@@ -5135,6 +5911,12 @@ function initApp() {
       alert(err.message);
     }
   });
+
+  // Strava Bulk Export ZIP import UI
+  initStravaImportUI();
+
+  // Ask Coach Chat Drawer UI
+  initCoachChatUI();
 
   const cachedScheme = safeStorageGet("peakpulse-theme", "auto");
   applyTheme(cachedScheme);
