@@ -197,7 +197,7 @@ def test_web_api_overview_activities_streams_and_status(tmp_path: Path) -> None:
     full_jpeg_bytes = buf.getvalue()
 
     with Storage(settings.db_path, settings.streams_dir) as storage:
-        storage.set_cached_place_label(45.4642, 9.19, "Siziano, Province of Pavia")
+        storage.set_cached_place_label(45.4642, 9.19, "Bormio, Province of Sondrio")
         _, rel_path, size = storage.save_photo_file(
             502, "2026-06-15T08:00:00Z", "uid-gal-1", full_jpeg_bytes, "image/jpeg"
         )
@@ -221,7 +221,7 @@ def test_web_api_overview_activities_streams_and_status(tmp_path: Path) -> None:
     assert photos_payload["total"] == 1
     photo = photos_payload["items"][0]
     assert photo["unique_id"] == "uid-gal-1"
-    assert photo["city"] == "Siziano"  # Only city, no province
+    assert photo["city"] == "Bormio"  # Only city, no province
     assert photo["day_key"] == "2026-06-15"
     assert photo["activity_id"] == 502
     assert photo["thumb_url"] == "/api/photos/thumb/uid-gal-1"
@@ -230,7 +230,7 @@ def test_web_api_overview_activities_streams_and_status(tmp_path: Path) -> None:
     # Sport & city search filters work on /api/photos
     assert client.get("/api/photos", params={"sport": "Ride"}).json()["total"] == 0
     assert client.get("/api/photos", params={"sport": "Run"}).json()["total"] == 1
-    assert client.get("/api/photos", params={"search": "siziano"}).json()["total"] == 1
+    assert client.get("/api/photos", params={"search": "bormio"}).json()["total"] == 1
     assert client.get("/api/photos", params={"search": "roma"}).json()["total"] == 0
 
     # Thumbnail endpoint returns downscaled image (height 420), full endpoint returns original
@@ -250,11 +250,11 @@ def test_map_merges_same_locality_across_activity_types(tmp_path: Path) -> None:
     """Activities of different types in the same locality (>5 km apart) merge into one place."""
     settings = Settings(client_id="cid", client_secret="csec", data_dir=tmp_path)
     with Storage(settings.db_path, settings.streams_dir) as storage:
-        # Two activities in Bronte, Sicilia starting ~7.5 km apart (separate 5 km clusters)
+        # Two activities in Cortina d'Ampezzo, Veneto starting ~7.5 km apart (separate 5 km clusters)
         storage.upsert_activity_summary(
             {
                 "id": 901,
-                "name": "Bronte Morning Run",
+                "name": "Cortina Morning Run",
                 "type": "Run",
                 "sport_type": "Run",
                 "start_date": "2025-08-10T07:00:00Z",
@@ -263,13 +263,13 @@ def test_map_merges_same_locality_across_activity_types(tmp_path: Path) -> None:
                 "moving_time": 3600,
                 "elapsed_time": 3700,
                 "total_elevation_gain": 250.0,
-                "start_latlng": [37.787, 14.841],
+                "start_latlng": [46.540, 12.135],
             }
         )
         storage.upsert_activity_summary(
             {
                 "id": 902,
-                "name": "Bronte Trail Hike",
+                "name": "Cortina Trail Hike",
                 "type": "Hike",
                 "sport_type": "Hike",
                 "start_date": "2026-04-12T08:00:00Z",
@@ -278,14 +278,14 @@ def test_map_merges_same_locality_across_activity_types(tmp_path: Path) -> None:
                 "moving_time": 10800,
                 "elapsed_time": 12000,
                 "total_elevation_gain": 900.0,
-                "start_latlng": [37.855, 14.841],
+                "start_latlng": [46.608, 12.135],
             }
         )
-        # Another activity in a different locality (Pavia, Lombardia)
+        # Another activity in a different locality (Firenze, Toscana)
         storage.upsert_activity_summary(
             {
                 "id": 903,
-                "name": "Pavia Ride",
+                "name": "Firenze Ride",
                 "type": "Ride",
                 "sport_type": "Ride",
                 "start_date": "2026-05-01T08:00:00Z",
@@ -294,12 +294,12 @@ def test_map_merges_same_locality_across_activity_types(tmp_path: Path) -> None:
                 "moving_time": 5400,
                 "elapsed_time": 5600,
                 "total_elevation_gain": 300.0,
-                "start_latlng": [45.198, 9.171],
+                "start_latlng": [43.769, 11.255],
             }
         )
-        storage.set_cached_place_label(37.787, 14.841, "Bronte, Sicilia")
-        storage.set_cached_place_label(37.855, 14.841, "Bronte, Sicilia")
-        storage.set_cached_place_label(45.198, 9.171, "Pavia, Lombardia")
+        storage.set_cached_place_label(46.540, 12.135, "Cortina d'Ampezzo, Veneto")
+        storage.set_cached_place_label(46.608, 12.135, "Cortina d'Ampezzo, Veneto")
+        storage.set_cached_place_label(43.769, 11.255, "Firenze, Toscana")
 
     app = create_app(settings)
     client = TestClient(app)
@@ -312,25 +312,25 @@ def test_map_merges_same_locality_across_activity_types(tmp_path: Path) -> None:
     assert data["stats"]["places_count"] == 2
     assert len(data["places"]) == 2
 
-    bronte = data["places"][0]
-    assert bronte["place_name"] == "Bronte, Sicilia"
-    assert bronte["count"] == 2
-    assert bronte["distance_km"] == 30.0
-    assert bronte["elevation_m"] == 1150.0
-    assert bronte["first_date"] == "2025-08-10"
-    assert bronte["last_date"] == "2026-04-12"
-    assert set(bronte["activity_ids"]) == {901, 902}
-    sports_by_name = {s["sport"]: s for s in bronte["sports"]}
+    cortina = data["places"][0]
+    assert cortina["place_name"] == "Cortina d'Ampezzo, Veneto"
+    assert cortina["count"] == 2
+    assert cortina["distance_km"] == 30.0
+    assert cortina["elevation_m"] == 1150.0
+    assert cortina["first_date"] == "2025-08-10"
+    assert cortina["last_date"] == "2026-04-12"
+    assert set(cortina["activity_ids"]) == {901, 902}
+    sports_by_name = {s["sport"]: s for s in cortina["sports"]}
     assert set(sports_by_name.keys()) == {"Run", "Hike"}
     assert sports_by_name["Run"]["count"] == 1
     assert sports_by_name["Run"]["distance_km"] == 12.0
     assert sports_by_name["Hike"]["count"] == 1
     assert sports_by_name["Hike"]["distance_km"] == 18.0
 
-    pavia = data["places"][1]
-    assert pavia["place_name"] == "Pavia, Lombardia"
-    assert pavia["count"] == 1
-    assert pavia["activity_ids"] == [903]
+    firenze = data["places"][1]
+    assert firenze["place_name"] == "Firenze, Toscana"
+    assert firenze["count"] == 1
+    assert firenze["activity_ids"] == [903]
 
 
 def test_format_nominatim_label_prefers_municipality_over_frazione() -> None:
@@ -341,55 +341,55 @@ def test_format_nominatim_label_prefers_municipality_over_frazione() -> None:
         _format_nominatim_label(
             {
                 "address": {
-                    "village": "Dal Pozzo",
-                    "municipality": "Ceriano Laghetto",
-                    "state": "Lombardia",
+                    "village": "San Piero",
+                    "municipality": "Trento",
+                    "state": "Trentino-Alto Adige",
                     "country": "Italia",
                 }
             }
         )
-        == "Ceriano Laghetto, Lombardia"
+        == "Trento, Trentino-Alto Adige"
     )
     # Frazione tagged as hamlet/suburb while parent comune is in town
     assert (
         _format_nominatim_label(
             {
                 "address": {
-                    "hamlet": "Chianchitta",
-                    "town": "Giardini-Naxos",
-                    "state": "Sicilia",
+                    "hamlet": "Pocol",
+                    "town": "Cortina d'Ampezzo",
+                    "state": "Veneto",
                     "country": "Italia",
                 }
             }
         )
-        == "Giardini-Naxos, Sicilia"
+        == "Cortina d'Ampezzo, Veneto"
     )
     # Small standalone comune tagged only as village still resolves to its name
     assert (
         _format_nominatim_label(
             {
                 "address": {
-                    "village": "Siziano",
+                    "village": "Bellagio",
                     "state": "Lombardia",
                     "country": "Italia",
                 }
             }
         )
-        == "Siziano, Lombardia"
+        == "Bellagio, Lombardia"
     )
     # Inter-municipal unions (Unione dei Comuni / Comunità Montana) are skipped in favor of actual comune
     assert (
         _format_nominatim_label(
             {
                 "address": {
-                    "municipality": "Unione dei Comuni I Fontanili",
-                    "village": "Gaggiano",
+                    "municipality": "Unione dei Comuni Alta Valle",
+                    "village": "Bormio",
                     "state": "Lombardia",
                     "country": "Italia",
                 }
             }
         )
-        == "Gaggiano, Lombardia"
+        == "Bormio, Lombardia"
     )
     assert (
         _format_nominatim_label(
@@ -406,11 +406,11 @@ def test_format_nominatim_label_prefers_municipality_over_frazione() -> None:
     )
     # zoom=10 returning only an inter-municipal union or country-only (offshore swim) triggers finer zoom
     assert _needs_finer_nominatim_zoom(
-        {"address": {"municipality": "Unione dei Comuni I Fontanili", "state": "Lombardia"}}
+        {"address": {"municipality": "Unione dei Comuni Alta Valle", "state": "Lombardia"}}
     )
     assert _needs_finer_nominatim_zoom({"address": {"country": "Italia"}})
     assert not _needs_finer_nominatim_zoom(
-        {"address": {"town": "Avola", "state": "Sicilia", "country": "Italia"}}
+        {"address": {"town": "Siena", "state": "Toscana", "country": "Italia"}}
     )
 
 
