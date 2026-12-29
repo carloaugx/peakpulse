@@ -26,6 +26,11 @@
   </developer>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.1.1" date="2026-12-29">
+      <description>
+        <p>Small UI enhancements, global Coach Language setting, and minor refinements.</p>
+      </description>
+    </release>
     <release version="1.1.0" date="2026-12-28">
       <description>
         <p>Interactive Ask Coach streaming chat drawer across Training, Health, and single Activity views (strictly capped at 365 days with cross-context training/health overviews and persistent SQLite history), offline Strava Bulk Export (.zip) importer with FIT/GPX/TCX telemetry parsing (no Strava subscription required), and improved Activity detail scroll &amp; back navigation.</p>

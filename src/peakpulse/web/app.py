@@ -43,46 +43,10 @@ STATIC_DIR = Path(__file__).parent / "static"
 PACKAGED_ASSETS_DIR = STATIC_DIR / "assets"
 REPO_ASSETS_DIR = Path(__file__).resolve().parents[3] / "assets"
 GITHUB_REPO_URL = "https://github.com/carloaugx/peakpulse"
-GITHUB_RELEASES_API_URL = "https://api.github.com/repos/carloaugx/peakpulse/releases/latest"
-GITHUB_RELEASES_PAGE_URL = f"{GITHUB_REPO_URL}/releases/latest"
-_UPDATE_CHECK_TTL_SEC = 6 * 3600.0
-_UPDATE_CHECK_ERROR_TTL_SEC = 300.0
 
 
 class OpenRepoRequest(BaseModel):
     url: Optional[str] = Field(default=None, max_length=512)
-
-
-_SEMVER_RE = re.compile(r"^[vV]?(\d+(?:\.\d+)*)(?:([-+].*))?$")
-
-
-def _parse_version(version_str: str) -> tuple[tuple[int, ...], bool] | None:
-    """Parse a version tag like 'v0.9.0' or '0.8.0-rc.1' into ((major, minor, ...), is_stable)."""
-    if not isinstance(version_str, str):
-        return None
-    m = _SEMVER_RE.match(version_str.strip())
-    if not m:
-        return None
-    nums = tuple(int(part) for part in m.group(1).split("."))
-    suffix = m.group(2) or ""
-    is_stable = not suffix.startswith("-")
-    return nums, is_stable
-
-
-def is_newer_version(latest: str, current: str) -> bool:
-    """Return True if `latest` represents a strictly newer version than `current`."""
-    parsed_latest = _parse_version(latest)
-    parsed_current = _parse_version(current)
-    if parsed_latest is None or parsed_current is None:
-        return False
-    latest_nums, latest_stable = parsed_latest
-    current_nums, current_stable = parsed_current
-    max_len = max(len(latest_nums), len(current_nums))
-    padded_latest = latest_nums + (0,) * (max_len - len(latest_nums))
-    padded_current = current_nums + (0,) * (max_len - len(current_nums))
-    if padded_latest != padded_current:
-        return padded_latest > padded_current
-    return latest_stable and not current_stable
 
 
 def _sanitize_github_url(url: Optional[str], fallback: str = GITHUB_REPO_URL) -> str:
@@ -93,40 +57,6 @@ def _sanitize_github_url(url: Optional[str], fallback: str = GITHUB_REPO_URL) ->
     if cleaned == GITHUB_REPO_URL or cleaned.startswith(f"{GITHUB_REPO_URL}/"):
         return cleaned
     return fallback
-
-
-def _fetch_latest_github_release(timeout: float = 4.0) -> dict[str, Any] | None:
-    """Fetch latest GitHub release metadata; returns None on any network/API failure."""
-    try:
-        with httpx.Client(
-            headers={
-                "Accept": "application/vnd.github+json",
-                "User-Agent": f"PeakPulse/{APP_VERSION}",
-            },
-            timeout=timeout,
-            follow_redirects=True,
-        ) as client:
-            resp = client.get(GITHUB_RELEASES_API_URL)
-        if resp.status_code != 200:
-            return None
-        payload = resp.json()
-        if not isinstance(payload, dict):
-            return None
-        if payload.get("draft") or payload.get("prerelease"):
-            return None
-        tag_name = str(payload.get("tag_name") or "").strip()
-        if not tag_name:
-            return None
-        html_url = _sanitize_github_url(payload.get("html_url"), fallback=GITHUB_RELEASES_PAGE_URL)
-        release_name = str(payload.get("name") or "").strip() or None
-        return {
-            "tag_name": tag_name,
-            "version": tag_name.lstrip("vV"),
-            "html_url": html_url,
-            "release_name": release_name,
-        }
-    except Exception:
-        return None
 
 
 class SyncStartRequest(BaseModel):
@@ -147,7 +77,6 @@ class AppSettingsRequest(BaseModel):
     color_scheme: Optional[Literal["auto", "light", "dark"]] = None
     unit_system: Optional[Literal["metric", "imperial"]] = None
     photos_enabled: Optional[bool] = None
-    update_check_enabled: Optional[bool] = None
     default_sport: Optional[str] = Field(default=None, max_length=80)
     coach_language: Optional[Literal["it", "en"]] = None
     ai_cloud_timeout_sec: Optional[int] = Field(default=None, ge=15, le=1800)
@@ -413,7 +342,6 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
         if unit_system not in ("metric", "imperial"):
             unit_system = "metric"
         photos_enabled = storage.get_sync_state("photos_enabled") == "true"
-        update_check_enabled = storage.get_sync_state("update_check_enabled") != "false"
         default_sport = (storage.get_sync_state("default_sport") or "").strip() or "All"
         coach_language = storage.get_sync_state("coach_language")
         if coach_language not in ("it", "en"):
@@ -439,7 +367,6 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
             "photos_enabled": photos_enabled,
             "garmin_configured": cur.has_garmin_credentials,
             "ai_configured": cur.has_ai_credentials,
-            "update_check_enabled": update_check_enabled,
             "default_sport": default_sport,
             "coach_language": coach_language,
             "ai_cloud_timeout_sec": ai_cloud_timeout_sec,
@@ -539,12 +466,6 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
             headers={"Cache-Control": "no-cache"},
         )
 
-    update_check_lock = threading.Lock()
-    update_check_cache: dict[str, Any] = {
-        "expires_at": 0.0,
-        "payload": None,
-    }
-
     @app.post("/api/open-repo")
     def api_open_repo(req: Optional[OpenRepoRequest] = Body(default=None)) -> dict[str, Any]:
         target_url = _sanitize_github_url(req.url if req else None, fallback=GITHUB_REPO_URL)
@@ -558,57 +479,6 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
         else:
             webbrowser.open(target_url)
         return {"ok": True, "url": target_url}
-
-    @app.get("/api/update-check")
-    def api_update_check(force: bool = Query(default=False)) -> dict[str, Any]:
-        with Storage(resolved_settings.db_path, resolved_settings.streams_dir) as storage:
-            enabled = storage.get_sync_state("update_check_enabled") != "false"
-        if not enabled:
-            return {
-                "enabled": False,
-                "current_version": APP_VERSION,
-                "latest_version": None,
-                "update_available": False,
-                "release_url": GITHUB_RELEASES_PAGE_URL,
-                "release_name": None,
-            }
-
-        now = time.monotonic()
-        with update_check_lock:
-            if (
-                not force
-                and update_check_cache["payload"] is not None
-                and now < update_check_cache["expires_at"]
-            ):
-                return dict(update_check_cache["payload"])
-
-        release = _fetch_latest_github_release()
-        if release is None:
-            result = {
-                "enabled": True,
-                "current_version": APP_VERSION,
-                "latest_version": None,
-                "update_available": False,
-                "release_url": GITHUB_RELEASES_PAGE_URL,
-                "release_name": None,
-            }
-            ttl = _UPDATE_CHECK_ERROR_TTL_SEC
-        else:
-            latest_version = release["version"]
-            result = {
-                "enabled": True,
-                "current_version": APP_VERSION,
-                "latest_version": latest_version,
-                "update_available": is_newer_version(latest_version, APP_VERSION),
-                "release_url": release["html_url"],
-                "release_name": release["release_name"],
-            }
-            ttl = _UPDATE_CHECK_TTL_SEC
-
-        with update_check_lock:
-            update_check_cache["payload"] = result
-            update_check_cache["expires_at"] = time.monotonic() + ttl
-        return dict(result)
 
     @app.get("/api/overview")
     def api_overview(
@@ -1285,10 +1155,6 @@ def create_app(settings: Settings | None = None, *, enable_startup_sync: bool = 
             if req.photos_enabled is not None:
                 storage.set_sync_state(
                     "photos_enabled", "true" if req.photos_enabled else "false"
-                )
-            if req.update_check_enabled is not None:
-                storage.set_sync_state(
-                    "update_check_enabled", "true" if req.update_check_enabled else "false"
                 )
             if req.default_sport is not None:
                 cleaned = req.default_sport.strip() or "All"

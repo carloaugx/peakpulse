@@ -255,36 +255,6 @@ html, body {
   color: var(--orange);
 }
 
-.github-footer-btn.update-available {
-  border-color: rgba(22, 163, 74, 0.45);
-  background: var(--green-soft);
-  color: var(--green);
-  font-size: 13px;
-  font-weight: 600;
-}
-
-[data-theme="dark"] .github-footer-btn.update-available {
-  border-color: rgba(34, 197, 94, 0.45);
-}
-
-.github-footer-btn.update-available svg {
-  color: var(--green);
-}
-
-.github-footer-btn.update-available:hover {
-  border-color: var(--green);
-  background: rgba(22, 163, 74, 0.2);
-  color: var(--green);
-}
-
-[data-theme="dark"] .github-footer-btn.update-available:hover {
-  background: rgba(34, 197, 94, 0.24);
-}
-
-.github-footer-btn.update-available:hover svg {
-  color: var(--green);
-}
-
 /* Main */
 .main {
   padding: 20px 26px 32px;
@@ -315,6 +285,17 @@ html, body {
   display: flex;
   align-items: center;
   gap: 10px;
+}
+
+.topbar-controls select,
+.topbar-controls .btn {
+  height: 36px;
+  box-sizing: border-box;
+}
+
+.topbar-controls .btn {
+  padding-top: 0;
+  padding-bottom: 0;
 }
 
 select, .search-input {
@@ -1689,6 +1670,26 @@ select:focus, .search-input:focus {
   flex-wrap: wrap;
 }
 
+.ai-disclaimer {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--red);
+  line-height: 1.35;
+}
+
+.insight-controls-top .ai-disclaimer {
+  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+}
+
+.ai-disclaimer-drawer {
+  text-align: center;
+  padding: 6px 16px 4px;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}
+
 .insight-control-fields {
   display: flex;
   align-items: flex-end;
@@ -2911,8 +2912,7 @@ select:focus, .search-input:focus {
   display: flex;
   align-items: flex-end;
   gap: 8px;
-  padding: 10px 14px 14px;
-  border-top: 1px solid var(--border);
+  padding: 6px 14px 14px;
   background: var(--surface);
 }
 

@@ -6,7 +6,7 @@
   <title>PeakPulse</title>
   <link rel="icon" type="image/png" href="/assets/icon.png" />
   <link rel="stylesheet" href="/static/vendor/leaflet.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=17" />
+  <link rel="stylesheet" href="/static/styles.css?v=20" />
   <script src="/static/vendor/echarts.min.js"></script>
   <script src="/static/vendor/leaflet.js"></script>
   <script src="/static/vendor/leaflet-heat.js"></script>
@@ -144,6 +144,12 @@
             <select id="insights-sport" aria-label="Filter insights by sport">
               <option value="All">All Sports</option>
             </select>
+            <button type="button" id="btn-insight-generate" class="btn btn-primary btn-sm ask-coach-btn" title="Generate AI Coach insight for the selected sport">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="15" height="15" aria-hidden="true">
+                <path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8L12 2z" />
+              </svg>
+              <span id="btn-insight-generate-label">Coach Insight</span>
+            </button>
           </div>
           <div id="health-topbar-controls" class="month-nav" style="display:none;">
             <select id="health-range" aria-label="Health date range">
@@ -153,6 +159,20 @@
               <option value="365">Last 365 days</option>
               <option value="0">All Time</option>
             </select>
+            <button
+              type="button"
+              id="btn-health-sync"
+              class="btn btn-secondary btn-sm ask-coach-btn"
+              title="Sync Garmin Connect health metrics now"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14" aria-hidden="true">
+                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                <path d="M3 3v5h5" />
+                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                <path d="M16 16h5v5" />
+              </svg>
+              <span>Sync Health</span>
+            </button>
           </div>
           <select id="filter-year" aria-label="Filter by year" style="display:none;">
             <option value="">All Years</option>
@@ -791,6 +811,10 @@
 
         <!-- Coach Controls & Goal -->
         <div class="card insight-controls-card">
+          <div class="card-header">
+            <h2>Coach Settings</h2>
+            <span class="card-hint">Provider, model &amp; athlete goal</span>
+          </div>
           <div class="insight-controls-top">
             <div class="insight-control-fields">
               <label class="insight-field">
@@ -801,22 +825,8 @@
                 <span>Model</span>
                 <select id="insight-model" aria-label="AI Model"></select>
               </label>
-              <label class="insight-field">
-                <span>Coach Language</span>
-                <select id="insight-language" aria-label="Coach Language">
-                  <option value="it">Italiano</option>
-                  <option value="en">English</option>
-                </select>
-              </label>
             </div>
-            <div class="insight-control-actions">
-              <button type="button" id="btn-insight-generate" class="btn btn-primary ask-coach-btn">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="15" height="15" aria-hidden="true">
-                  <path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8L12 2z" />
-                </svg>
-                <span id="btn-insight-generate-label">Generate Coach Insight</span>
-              </button>
-            </div>
+            <span class="ai-disclaimer">AI can make mistakes. Not medical advice.</span>
           </div>
 
           <div class="insight-goal-row">
@@ -859,7 +869,7 @@
           <h3>No coach insight saved yet for this sport</h3>
           <p class="muted">
             Your 7-day, 30-day, and 365-day metrics above are computed locally at zero cost.
-            Click <strong>Generate Coach Insight</strong> whenever you want an AI coaching review —
+            Click <strong>Coach Insight</strong> whenever you want an AI coaching review —
             the result will be saved locally so you don't burn extra tokens.
           </p>
         </div>
@@ -1445,6 +1455,21 @@
 
             <div class="setting-row">
               <div class="setting-info">
+                <div class="setting-title">Coach Language</div>
+                <div class="setting-desc">
+                  Language used by AI Coach across Insights reports and Ask Coach conversations.
+                </div>
+              </div>
+              <div class="setting-control">
+                <select id="set-coach-language" class="settings-select" aria-label="Coach Language">
+                  <option value="it">Italiano</option>
+                  <option value="en">English</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
                 <div class="setting-title">Activity Photos</div>
                 <div class="setting-desc">
                   Download Strava activity photos locally during sync and show the Photos gallery tab.
@@ -1453,21 +1478,6 @@
               <div class="setting-control">
                 <label class="toggle-switch" aria-label="Enable activity photos">
                   <input type="checkbox" id="set-photos-enabled" />
-                  <span class="toggle-track"></span>
-                </label>
-              </div>
-            </div>
-
-            <div class="setting-row">
-              <div class="setting-info">
-                <div class="setting-title">Check for updates</div>
-                <div class="setting-desc">
-                  Check GitHub Releases at startup and highlight the footer button when a new version is available.
-                </div>
-              </div>
-              <div class="setting-control">
-                <label class="toggle-switch" aria-label="Check for updates">
-                  <input type="checkbox" id="set-update-check-enabled" checked />
                   <span class="toggle-track"></span>
                 </label>
               </div>
@@ -1507,6 +1517,7 @@
     <div id="coach-chat-messages" class="coach-chat-messages"></div>
     <div id="coach-chat-error" class="insight-error coach-chat-error hidden"></div>
 
+    <div class="ai-disclaimer ai-disclaimer-drawer">AI can make mistakes. Not medical advice.</div>
     <form id="coach-chat-form" class="coach-chat-input-bar">
       <textarea
         id="coach-chat-input"
@@ -1520,6 +1531,6 @@
     </form>
   </aside>
 
-  <script src="/static/app.js?v=107"></script>
+  <script src="/static/app.js?v=108"></script>
 </body>
 </html>

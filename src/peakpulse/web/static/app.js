@@ -76,7 +76,6 @@ const state = {
     photos_enabled: false,
     garmin_configured: false,
     ai_configured: false,
-    update_check_enabled: true,
     default_sport: "All",
     coach_language: "it",
     ai_cloud_timeout_sec: 150,
@@ -86,7 +85,6 @@ const state = {
   healthDays: 30,
   healthData: null,
   settingsSavedTimer: null,
-  updateInfo: null,
   selectedImportFile: null,
   importUploading: false,
 };
@@ -418,13 +416,11 @@ function renderSettingsControls() {
   if (autoChk) autoChk.checked = Boolean(s.auto_sync_on_startup);
   const phChk = document.getElementById("set-photos-enabled");
   if (phChk) phChk.checked = s.photos_enabled === true;
-  const updChk = document.getElementById("set-update-check-enabled");
-  if (updChk) updChk.checked = s.update_check_enabled !== false;
   const sportSel = document.getElementById("set-default-sport");
   if (sportSel && Array.from(sportSel.options).some((o) => o.value === s.default_sport)) {
     sportSel.value = s.default_sport;
   }
-  const langEl = document.getElementById("insight-language");
+  const langEl = document.getElementById("set-coach-language");
   if (langEl && (s.coach_language === "it" || s.coach_language === "en")) {
     langEl.value = s.coach_language;
   }
@@ -463,12 +459,6 @@ function applyLoadedSettings(payload, { applySport = false } = {}) {
   }
   if (typeof payload.ai_configured === "boolean") {
     state.settings.ai_configured = payload.ai_configured;
-  }
-  if (typeof payload.update_check_enabled === "boolean") {
-    state.settings.update_check_enabled = payload.update_check_enabled;
-    if (!payload.update_check_enabled) {
-      applyUpdateStatus(null);
-    }
   }
   if (typeof payload.default_sport === "string" && payload.default_sport.trim()) {
     state.settings.default_sport = payload.default_sport.trim();
@@ -3145,6 +3135,12 @@ function renderStatus(data) {
   state.syncRunning = Boolean(sync.running);
   state.syncPhase = sync.phase || "idle";
   state.syncMessage = sync.message || "";
+  const healthSyncBtn = document.getElementById("btn-health-sync");
+  if (healthSyncBtn) {
+    healthSyncBtn.disabled = state.syncRunning;
+    const labelEl = healthSyncBtn.querySelector("span");
+    if (labelEl) labelEl.textContent = state.syncRunning ? "Syncing…" : "Sync Health";
+  }
   if (state.view === "photos") {
     updatePhotosSyncBanner();
   }
@@ -3168,7 +3164,7 @@ function renderStatus(data) {
     const box = document.getElementById("sync-log-console");
     const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
     box.innerHTML = sync.logs
-      .map((l) => `<div class="log-line log-${l.level}">[${l.timestamp.slice(11, 19)}] ${escapeHtml(l.text)}</div>`)
+      .map((l) => `<div class="log-line log-${l.level}">[${escapeHtml(fmtTimeLocal(l.timestamp))}] ${escapeHtml(l.text)}</div>`)
       .join("");
     if (atBottom) box.scrollTop = box.scrollHeight;
   }
@@ -3188,7 +3184,7 @@ function connectSyncEvents() {
   state.syncEventSource = es;
 }
 
-async function triggerSync(mode, limit = null, { wellnessOnly = false } = {}) {
+async function triggerSync(mode, limit = null, { wellnessOnly = false, stayOnView = false } = {}) {
   const wait = document.getElementById("opt-wait-limit").checked;
   try {
     await apiPost("/api/sync/start", {
@@ -3197,7 +3193,7 @@ async function triggerSync(mode, limit = null, { wellnessOnly = false } = {}) {
       wait_on_short_limit: wait,
       wellness_only: wellnessOnly,
     });
-    switchView("sync");
+    if (!stayOnView) switchView("sync");
   } catch (err) {
     alert(err.message);
   }
@@ -4455,6 +4451,18 @@ function fmtDateTimeLocal(iso) {
   });
 }
 
+function fmtTimeLocal(iso) {
+  if (!iso) return "";
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return String(iso).slice(11, 19);
+  return dt.toLocaleTimeString("en-GB", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+}
+
 function populateInsightsSportDropdown(sports) {
   const sel = document.getElementById("insights-sport");
   if (!sel) return;
@@ -4604,7 +4612,7 @@ function updateGenerateButtonState() {
   const hasModel = Boolean(modelVal);
   const hasActivities = (state.insightsData?.context?.total_activities_all_time || 0) > 0;
   genBtn.disabled = state.insightsGenerating || !hasConfigured || !hasModel || !hasActivities;
-  const labelText = state.insightsGenerating ? "Analyzing..." : "Generate Coach Insight";
+  const labelText = state.insightsGenerating ? "Analyzing..." : "Coach Insight";
   if (genLabel) genLabel.textContent = labelText;
   else genBtn.textContent = labelText;
 }
@@ -4842,7 +4850,7 @@ async function triggerGenerateInsight() {
   if (state.insightsGenerating) return;
   const provider = document.getElementById("insight-provider").value;
   const model = document.getElementById("insight-model").value;
-  const language = document.getElementById("insight-language").value;
+  const language = state.settings.coach_language || "it";
   const goal = document.getElementById("insight-goal-input").value.trim();
 
   setInsightError("");
@@ -4889,39 +4897,6 @@ async function deleteSelectedInsight() {
     await loadInsights();
   } catch (err) {
     setInsightError(err.message || "Failed to delete insight.");
-  }
-}
-
-// ---------- Update Notifier ----------
-
-function applyUpdateStatus(info) {
-  state.updateInfo = info || null;
-  const btn = document.getElementById("sidebar-github-link");
-  const label = document.getElementById("sidebar-github-label");
-  if (!btn || !label) return;
-
-  if (info && info.update_available) {
-    const versionTag = info.latest_version ? `v${String(info.latest_version).replace(/^v/i, "")}` : "new version";
-    btn.classList.add("update-available");
-    label.textContent = "Update Available";
-    btn.title = `Update available (${versionTag}) — Open release on GitHub`;
-  } else {
-    btn.classList.remove("update-available");
-    label.textContent = "GitHub";
-    btn.title = "Open PeakPulse on GitHub";
-  }
-}
-
-async function checkForUpdates() {
-  if (state.settings.update_check_enabled === false) {
-    applyUpdateStatus(null);
-    return;
-  }
-  try {
-    const data = await apiGet("/api/update-check");
-    applyUpdateStatus(data);
-  } catch {
-    // Offline or GitHub API unreachable — keep default GitHub button silently
   }
 }
 
@@ -5470,11 +5445,7 @@ function initApp() {
   if (sidebarGithubLink) {
     sidebarGithubLink.addEventListener("click", (e) => {
       e.preventDefault();
-      const releaseUrl =
-        state.updateInfo && state.updateInfo.update_available && state.updateInfo.release_url
-          ? state.updateInfo.release_url
-          : "https://github.com/carloaugx/peakpulse";
-      openExternalGithub(releaseUrl);
+      openExternalGithub("https://github.com/carloaugx/peakpulse");
     });
   }
 
@@ -5527,13 +5498,6 @@ function initApp() {
 
   document.getElementById("insight-model").addEventListener("change", (e) => {
     safeStorageSet(`peakpulse-insight-model-${document.getElementById("insight-provider").value}`, e.target.value);
-  });
-
-  document.getElementById("insight-language").addEventListener("change", (e) => {
-    const lang = e.target.value;
-    state.settings.coach_language = lang;
-    safeStorageSet("peakpulse-insight-lang", lang);
-    apiPost("/api/settings", { coach_language: lang }).catch(console.error);
   });
 
   document.getElementById("insight-goal-input").addEventListener("blur", () => {
@@ -5732,6 +5696,14 @@ function initApp() {
     persistSettings({ default_sport: sport }).catch((err) => alert(err.message));
   });
 
+  document.getElementById("set-coach-language").addEventListener("change", (e) => {
+    const lang = e.target.value === "en" ? "en" : "it";
+    state.settings.coach_language = lang;
+    safeStorageSet("peakpulse-insight-lang", lang);
+    if (state.coachChatOpen) renderCoachChatMessages();
+    persistSettings({ coach_language: lang }).catch((err) => alert(err.message));
+  });
+
   document.getElementById("set-photos-enabled").addEventListener("change", (e) => {
     const enabled = e.target.checked;
     state.settings.photos_enabled = enabled;
@@ -5851,6 +5823,9 @@ function initApp() {
     state.healthDays = Number(e.target.value);
     loadHealth().catch(console.error);
   });
+  document.getElementById("btn-health-sync").addEventListener("click", () => {
+    triggerSync("delta", null, { wellnessOnly: true, stayOnView: true });
+  });
   document.getElementById("btn-health-empty-sync").addEventListener("click", () => {
     triggerSync("delta", null, { wellnessOnly: true });
   });
@@ -5877,19 +5852,6 @@ function initApp() {
       .then((res) => {
         applyLoadedSettings(res);
         flashIntegrationsSaved();
-      })
-      .catch((err) => alert(err.message));
-  });
-
-  document.getElementById("set-update-check-enabled").addEventListener("change", (e) => {
-    const enabled = e.target.checked;
-    state.settings.update_check_enabled = enabled;
-    if (!enabled) {
-      applyUpdateStatus(null);
-    }
-    persistSettings({ update_check_enabled: enabled })
-      .then(() => {
-        if (enabled) checkForUpdates();
       })
       .catch((err) => alert(err.message));
   });
@@ -5934,9 +5896,10 @@ function initApp() {
     })
     .catch(() => {
       const savedLang = safeStorageGet("peakpulse-insight-lang", "it");
-      const langEl = document.getElementById("insight-language");
-      if (langEl && (savedLang === "it" || savedLang === "en")) {
-        langEl.value = savedLang;
+      if (savedLang === "it" || savedLang === "en") {
+        state.settings.coach_language = savedLang;
+        const langEl = document.getElementById("set-coach-language");
+        if (langEl) langEl.value = savedLang;
       }
     })
     .finally(() => {
@@ -5950,7 +5913,6 @@ function initApp() {
         .catch(() => {});
       loadStatus().catch(console.error);
       connectSyncEvents();
-      checkForUpdates();
     });
 }
 

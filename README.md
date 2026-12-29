@@ -13,6 +13,12 @@
   <img src="assets/screenshots/app.png" alt="PeakPulse Training dashboard on Linux" width="760" />
 </p>
 <p align="center">
+  <img src="assets/screenshots/health.png" alt="PeakPulse Garmin Connect Health dashboard (VO2 Max, HRV, Sleep Stages, Body Battery, Stress &amp; Steps)" width="760" />
+</p>
+<p align="center">
+  <img src="assets/screenshots/insights.png" alt="PeakPulse AI Coach Insights dashboard" width="760" />
+</p>
+<p align="center">
   <img src="assets/screenshots/places.png" alt="PeakPulse Places and GPS Heatmap" width="760" />
 </p>
 <p align="center">
@@ -20,9 +26,6 @@
 </p>
 <p align="center">
   <img src="assets/screenshots/activity.png" alt="PeakPulse Activity detail with GPS route and per-second telemetry" width="760" />
-</p>
-<p align="center">
-  <img src="assets/screenshots/health.png" alt="PeakPulse Garmin Connect Health dashboard (VO2 Max, HRV, Sleep Stages, Body Battery, Stress &amp; Steps)" width="760" />
 </p>
 
 ## Inspiration &amp; Credits
@@ -43,7 +46,7 @@ This project was generated using the **[Antigravity](https://antigravity.google/
 - **Activities explorer &amp; per-second telemetry** — search by activity title or starting city, filter by **Races Only** (from Strava `workout_type` tags), narrow by distance with an adaptive **dual-handle distance range slider (`min–max km` / `mi`)**, sort by any column, and inspect any session with an interactive GPS route map, zoomable multi-channel ECharts telemetry (heart rate, speed, altitude), and Laps / Metric Splits tables
 - **Activity Photos &amp; Google Photos-style gallery (optional, opt-in)** — enable **Activity Photos** in *Settings* to download Strava activity photos locally during sync (`data/photos/<year>/<activity_id>/`), browse them offline grouped by day and city with instant search, keep RAM usage low via cached `420px` JPEG thumbnails (`Pillow`), and open full-resolution images in a keyboard-navigable lightbox with one-click jump to the activity
 - **Records &amp; Personal Bests** — sport-specific personal records across *All Years* or any individual year (*Longest Distance*, *Longest Duration*, *Biggest Climb*, *Fastest Session*, *Highest Effort/Power*, *Best Month*, *Best Week*, *Longest Streak*) plus a **Best Efforts** table (`400m` to `Marathon` / `50K`) with year-vs-PR deltas and expandable **Top 3 podiums**
-- **Settings, encrypted Integrations &amp; smart sidebar** — collapsible **Integrations &amp; API Keys** cards for **Strava API** (with **in-app OAuth2** *Connect / Reconnect / Disconnect*), **Garmin Connect Health API** (with one-click **Test Connection**), **Cloud AI**, and **Local AI** (with **Test &amp; Discover Models** and configurable timeouts) — encrypted at rest with **AES-256-GCM** via your Linux **OS Keyring (`libsecret`)** with live status updates and automatic sidebar gating (**Health** and **Insights** tabs appear automatically only when their respective integrations are connected) — alongside **Color scheme** (*Auto* GNOME/GTK detection, *Light*, *Dark*), **Units** (*Metric* / *Imperial*), **Auto-sync on launch**, **Default sport**, **Activity Photos**, and **GitHub Release update notifications**
+- **Settings, encrypted Integrations &amp; smart sidebar** — collapsible **Integrations &amp; API Keys** cards for **Strava API** (with **in-app OAuth2** *Connect / Reconnect / Disconnect*), **Garmin Connect Health API** (with one-click **Test Connection**), **Cloud AI**, and **Local AI** (with **Test &amp; Discover Models** and configurable timeouts) — encrypted at rest with **AES-256-GCM** via your Linux **OS Keyring (`libsecret`)** with live status updates and automatic sidebar gating (**Health** and **Insights** tabs appear automatically only when their respective integrations are connected) — alongside **Color scheme** (*Auto* GNOME/GTK detection, *Light*, *Dark*), **Units** (*Metric* / *Imperial*), **Auto-sync on launch**, **Default sport**, **Coach Language** (*Italiano* / *English*), and **Activity Photos**
 - **Offline Strava Bulk Export (.zip) import (no subscription required)** — import your entire Strava archive (`activities.csv` in English or Italian, `.fit`/`.fit.gz`, `.gpx`/`.gpx.gz`, `.tcx`/`.tcx.gz` telemetry streams, laps, computed 1 km metric splits, gear, GPS polylines, and `media/` photos) directly from **Sync &amp; API → Import Strava Export (.zip)** or via `peakpulse import-strava <export.zip>` — ideal both for bootstrapping years of history without API rate limits and for using PeakPulse completely offline without a paid Strava subscription
 - **Sync &amp; API Control Panel &amp; automatic delta sync** — syncs new **Strava** activities (with a 7-day lookback for edits/photos and automatic 15-minute rate-limit handling) and **Garmin Connect Health** daily metrics automatically on startup or manually via live SSE progress and logs (`Sync Health Only` also available)
 - **Hybrid SQLite + Parquet (+ optional Photos) local archive** — relational workout metadata, laps, metric splits, gear, daily Garmin health records (`wellness_daily`), photo metadata, place cache, settings, and AI coach reports in SQLite (`peakpulse.db`, WAL mode), paired with ZSTD-compressed per-second telemetry streams in Apache Parquet (`streams/<year>/<activity_id>.parquet`)
@@ -64,7 +67,7 @@ This project was generated using the **[Antigravity](https://antigravity.google/
 - `src/peakpulse/sync.py` — Resumable Strava 4-phase sync engine (summaries → details/laps/splits/gear → Parquet streams → optional photos) + incremental Garmin Health daily sync &amp; VO2 Max backfill
 - `src/peakpulse/sync_manager.py` — Thread-safe background sync controller orchestrating Strava and Garmin Health syncs with cooperative cancellation and live log ring buffer
 - `src/peakpulse/desktop.py` — Native GTK/WebKit `pywebview` launcher (with Wayland/X11 window geometry persistence and browser fallback) and `.desktop` installer
-- `src/peakpulse/web/app.py` — FastAPI REST endpoints (`/api/overview`, `/api/monthly`, `/api/map`, `/api/activities`, `/api/photos/*`, `/api/records`, `/api/wellness`, `/api/insights/*`, `/api/coach/chat/*`, `/api/integrations/*`, `/api/settings`, `/api/status`, `/api/update-check`, `/api/sync/*`) and SSE streams
+- `src/peakpulse/web/app.py` — FastAPI REST endpoints (`/api/overview`, `/api/monthly`, `/api/map`, `/api/activities`, `/api/photos/*`, `/api/records`, `/api/wellness`, `/api/insights/*`, `/api/coach/chat/*`, `/api/integrations/*`, `/api/settings`, `/api/status`, `/api/sync/*`) and SSE streams
 - `src/peakpulse/web/static/` — Frontend UI (`index.html`, `styles.css`, `app.js`), offline-bundled `vendor/` (`ECharts`, `Leaflet`, `leaflet.heat`), and packaged `assets/`
 - `packaging/flatpak/` — Flatpak manifest, AppStream metadata, desktop entry, and reproducible `.flatpak` bundle builder (`build-flatpak.sh`)
 - `tests/` — Unit and API integration tests (`pytest`)
@@ -82,7 +85,7 @@ This project was generated using the **[Antigravity](https://antigravity.google/
 Download the `.flatpak` bundle from the latest GitHub Release (or build it locally with `./packaging/flatpak/build-flatpak.sh`) and install it:
 
 ```bash
-flatpak install --user peakpulse-1.1.0-x86_64.flatpak
+flatpak install --user peakpulse-1.1.1-x86_64.flatpak
 flatpak run io.github.carloaugx.PeakPulse
 ```
 
