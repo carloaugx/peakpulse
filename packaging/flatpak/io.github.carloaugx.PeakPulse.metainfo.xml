@@ -21,9 +21,48 @@
   </description>
   <launchable type="desktop-id">io.github.carloaugx.PeakPulse.desktop</launchable>
   <url type="homepage">https://github.com/carloaugx/peakpulse</url>
+  <url type="bugtracker">https://github.com/carloaugx/peakpulse/issues</url>
+  <url type="vcs-browser">https://github.com/carloaugx/peakpulse</url>
   <developer id="io.github.carloaugx">
-    <name>Carlo</name>
+    <name>carloaugx</name>
   </developer>
+  <provides>
+    <binary>peakpulse-desktop</binary>
+    <binary>peakpulse</binary>
+  </provides>
+  <branding>
+    <color type="primary" scheme_preference="light">#ff5500</color>
+    <color type="primary" scheme_preference="dark">#9a3412</color>
+  </branding>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <requires>
+    <display_length compare="ge">760</display_length>
+  </requires>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Multi-year training volume, activity calendar, and sport breakdown</caption>
+      <image>https://raw.githubusercontent.com/carloaugx/peakpulse/v1.1.1/assets/screenshots/overview.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Monthly training progress, cumulative distance, and heart rate zones</caption>
+      <image>https://raw.githubusercontent.com/carloaugx/peakpulse/v1.1.1/assets/screenshots/app.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Garmin Connect daily health, VO2 Max, HRV, sleep stages, and Body Battery</caption>
+      <image>https://raw.githubusercontent.com/carloaugx/peakpulse/v1.1.1/assets/screenshots/health.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>AI Coach Insights across 7-day, 30-day, and 365-day windows</caption>
+      <image>https://raw.githubusercontent.com/carloaugx/peakpulse/v1.1.1/assets/screenshots/insights.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Interactive GPS heatmap and places explorer</caption>
+      <image>https://raw.githubusercontent.com/carloaugx/peakpulse/v1.1.1/assets/screenshots/places.png</image>
+    </screenshot>
+  </screenshots>
   <content_rating type="oars-1.1" />
   <releases>
     <release version="1.1.1" date="2026-12-29">

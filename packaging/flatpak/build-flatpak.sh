@@ -31,6 +31,7 @@ mkdir -p \
   "$APP_DIR/files/bin" \
   "$APP_DIR/files/share/applications" \
   "$APP_DIR/files/share/metainfo" \
+  "$APP_DIR/files/share/licenses/${APP_ID}" \
   "$APP_DIR/files/share/icons/hicolor/scalable/apps" \
   "$APP_DIR/files/share/icons/hicolor/512x512/apps"
 
@@ -73,6 +74,7 @@ chmod 0755 "$APP_DIR/files/bin/peakpulse"
 
 install -m 0644 "$PKG_DIR/${APP_ID}.desktop" "$APP_DIR/files/share/applications/${APP_ID}.desktop"
 install -m 0644 "$PKG_DIR/${APP_ID}.metainfo.xml" "$APP_DIR/files/share/metainfo/${APP_ID}.metainfo.xml"
+install -m 0644 "$ROOT_DIR/LICENSE" "$APP_DIR/files/share/licenses/${APP_ID}/LICENSE"
 install -m 0644 "$ROOT_DIR/assets/icon.svg" "$APP_DIR/files/share/icons/hicolor/scalable/apps/${APP_ID}.svg"
 uv run --offline python3 -c '
 from PIL import Image
@@ -80,6 +82,23 @@ img = Image.open("'"$ROOT_DIR"'/assets/icon.png").convert("RGBA")
 img = img.resize((512, 512), Image.Resampling.LANCZOS)
 img.save("'"$APP_DIR"'/files/share/icons/hicolor/512x512/apps/'"${APP_ID}"'.png", "PNG")
 '
+
+echo "==> Validating and composing AppStream catalog metadata (for Bazaar / GNOME Software / flatpak list)..."
+appstreamcli validate --no-net "$PKG_DIR/${APP_ID}.metainfo.xml"
+appstreamcli compose \
+  --no-net \
+  --prefix=/ \
+  --origin=flatpak \
+  --image-format=png \
+  --components="${APP_ID}" \
+  --result-root="$APP_DIR/files" \
+  --data-dir="$APP_DIR/files/share/app-info/xmls" \
+  --icons-dir="$APP_DIR/files/share/app-info/icons" \
+  "$APP_DIR/files"
+# Standardize output filename to <APP_ID>.xml.gz (appstreamcli names it after --origin=flatpak.xml.gz)
+if [ -f "$APP_DIR/files/share/app-info/xmls/flatpak.xml.gz" ] && [ ! -f "$APP_DIR/files/share/app-info/xmls/${APP_ID}.xml.gz" ]; then
+  mv "$APP_DIR/files/share/app-info/xmls/flatpak.xml.gz" "$APP_DIR/files/share/app-info/xmls/${APP_ID}.xml.gz"
+fi
 
 echo "==> Finalizing Flatpak sandbox permissions..."
 flatpak build-finish "$APP_DIR" \
@@ -94,6 +113,7 @@ flatpak build-finish "$APP_DIR" \
 
 echo "==> Exporting OSTree repository and creating self-contained .flatpak bundle..."
 flatpak build-export "$REPO_DIR" "$APP_DIR" stable
+flatpak build-update-repo "$REPO_DIR"
 flatpak build-bundle "$REPO_DIR" "$BUNDLE_PATH" "$APP_ID" stable \
   --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo
 
